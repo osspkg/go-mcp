@@ -29,9 +29,12 @@ transport := mcphttp.NewTransport(mcphttp.Config{
 return server.Run(transport)
 ```
 
-The Streamable HTTP handler serves resumable `GET /mcp` event streams for a
-session. Notifications and server-initiated requests use bounded
-`Last-Event-ID` history; client responses are posted back to the same endpoint.
+Modern Streamable HTTP uses stateless `POST /mcp` requests with per-request
+metadata headers. Each request returns JSON or a request-scoped SSE stream;
+accepted notifications return `202` with no body. Long-lived change events use
+`subscriptions/listen`. For 2025-11-25 clients, the same handler retains the
+legacy session-bound GET stream and bounded `Last-Event-ID` history, including
+server-initiated requests.
 
 ## Legacy SSE
 

@@ -3,8 +3,8 @@
  *  Use of this source code is governed by a BSD 3-Clause license that can be found in the LICENSE file.
  */
 
-// Package mcp implements a small, stdlib-only server for the Model Context
-// Protocol revision 2025-11-25.
+// Package mcp implements a small, stdlib-only server for MCP 2026-07-28 and
+// the legacy 2025-11-25 protocol era.
 package mcp
 
 import (
@@ -29,7 +29,7 @@ var (
 	ErrStarted = errors.New("mcp: server already started")
 )
 
-// ServerInfo identifies a server during MCP initialization.
+// ServerInfo identifies a server during discovery or legacy initialization.
 type ServerInfo struct {
 	Name         string
 	Title        string
@@ -52,23 +52,60 @@ type Icon struct {
 type RequestMeta struct {
 	Transport string
 	Headers   map[string]string
-	SessionID string
-	Notify    NotificationSender
-	Call      ClientCaller
+	// ParameterHeaders contains Streamable HTTP Mcp-Param-* header values,
+	// grouped by their lower-case parameter name. Other transports leave it nil.
+	ParameterHeaders map[string][]string
+	SessionID        string
+	// ProtocolVersion is the version declared by this request, when present.
+	ProtocolVersion string
+	// ClientInfo contains the per-request identity metadata for modern MCP.
+	ClientInfo map[string]any
+	// ClientCapabilities contains the per-request capability metadata for modern MCP.
+	ClientCapabilities map[string]any
+	// LogLevel is the per-request minimum log severity requested by a modern client.
+	LogLevel *LogLevel
+	// Modern reports that the request uses the per-request metadata protocol era.
+	Modern bool
+	// Notify sends notifications on the active request or legacy connection.
+	Notify NotificationSender
+	// Call sends legacy server-initiated JSON-RPC requests to the client.
+	Call ClientCaller
 }
 
 // NotificationSender sends a JSON-RPC notification on the active connection.
 type NotificationSender func(context.Context, string, any) error
 
-// ClientCaller sends a server-initiated JSON-RPC request to the connected client.
+// ClientCaller sends a server-initiated JSON-RPC request to a connected legacy
+// client. Modern requests use multi-round-trip results instead.
 type ClientCaller func(context.Context, string, any) (json.RawMessage, error)
 
 // Request is the parsed JSON-RPC request passed through middleware.
 type Request struct {
-	Method string
-	Params json.RawMessage
-	Meta   RequestMeta
+	// ID is the request identifier, empty for notifications.
+	ID             json.RawMessage
+	Method         string
+	Params         json.RawMessage
+	InputResponses map[string]json.RawMessage
+	RequestState   string
+	Meta           RequestMeta
 }
+
+// InputRequest asks the client for additional input as part of a modern
+// multi-round-trip request.
+type InputRequest struct {
+	Method string `json:"method"`
+	Params any    `json:"params"`
+}
+
+// InputRequiredError returns an MRTR result from tools/call, resources/read,
+// or prompts/get. Applications must protect requestState against tampering
+// whenever it influences authorization or business logic.
+type InputRequiredError struct {
+	InputRequests map[string]InputRequest
+	RequestState  string
+}
+
+func (err InputRequiredError) Error() string { return "mcp: additional client input is required" }
 
 type requestContextKey struct{}
 
@@ -110,14 +147,43 @@ func (request Request) Log(ctx context.Context, level LogLevel, data any, logger
 }
 
 // SendNotification sends a notification when the transport supports it.
-func (request Request) SendNotification(ctx context.Context, method string, params any) error {
+func (request Request) SendNotification(ctx context.Context, method string, params any) error { //nolint:nestif // modern notifications are filtered by type and request metadata
 	if request.Meta.Notify == nil {
 		return errors.New("mcp: client notifications are unavailable")
+	}
+	//nolint:nestif // modern request notification filtering is deliberately centralized
+	if request.Meta.Modern {
+		switch method {
+		case "notifications/progress":
+		case "notifications/message":
+			if request.Meta.LogLevel == nil {
+				return nil
+			}
+			var message struct {
+				Level LogLevel `json:"level"`
+			}
+			encoded, err := json.Marshal(params)
+			if err != nil {
+				return err
+			}
+			if err := json.Unmarshal(encoded, &message); err != nil {
+				return err
+			}
+			if !validLogLevel(message.Level) {
+				return nil
+			}
+			if logLevelOrder(message.Level) < logLevelOrder(*request.Meta.LogLevel) {
+				return nil
+			}
+		default:
+			return errors.New("mcp: modern request notifications are limited to progress and message")
+		}
 	}
 	return request.Meta.Notify(ctx, method, params)
 }
 
-// CallClient sends a request to the connected MCP client.
+// CallClient sends a request to a connected legacy MCP client. Modern servers
+// use InputRequiredError to request client input through MRTR.
 func (request Request) CallClient(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	if request.Meta.Call == nil {
 		return nil, errors.New("mcp: client requests are unavailable")
@@ -138,7 +204,8 @@ type RequestObserver func(context.Context, Request, time.Duration)
 // Option configures a Server.
 type Option func(*Server) error
 
-// WithCapabilities sets additional server capability metadata advertised during initialize.
+// WithCapabilities sets additional server capability metadata advertised by
+// server/discover in the modern protocol and by initialize in legacy mode.
 func WithCapabilities(capabilities map[string]any) Option {
 	return func(server *Server) error {
 		server.capabilities = mapsClone(capabilities)
@@ -178,20 +245,22 @@ func WithRequestObserver(observers ...RequestObserver) Option {
 type Server struct {
 	info ServerInfo
 
-	mu            sync.RWMutex
-	started       bool
-	middleware    []Middleware
-	observers     []RequestObserver
-	tools         map[string]tool
-	resources     map[string]Resource
-	templates     []ResourceTemplate
-	prompts       map[string]Prompt
-	active        map[activeRequestKey]*activeRequest
-	capabilities  map[string]any
-	peers         map[string]peer
-	tasks         map[string]*taskRecord
-	subscriptions map[string]map[string]struct{}
-	logLevel      LogLevel
+	mu                     sync.RWMutex
+	started                bool
+	middleware             []Middleware
+	observers              []RequestObserver
+	tools                  map[string]tool
+	resources              map[string]Resource
+	templates              []ResourceTemplate
+	prompts                map[string]Prompt
+	active                 map[activeRequestKey]*activeRequest
+	capabilities           map[string]any
+	peers                  map[string]peer
+	modernSubscriptions    map[uint64]modernSubscription
+	nextModernSubscription uint64
+	tasks                  map[string]*taskRecord
+	subscriptions          map[string]map[string]struct{}
+	logLevel               LogLevel
 }
 
 func mapsClone(input map[string]any) map[string]any {
@@ -254,14 +323,15 @@ func New(info ServerInfo, options ...Option) (*Server, error) {
 		return nil, errors.New("mcp: server version is required")
 	}
 	server := &Server{
-		info:          info,
-		tools:         map[string]tool{},
-		resources:     map[string]Resource{},
-		prompts:       map[string]Prompt{},
-		active:        map[activeRequestKey]*activeRequest{},
-		peers:         map[string]peer{},
-		tasks:         map[string]*taskRecord{},
-		subscriptions: map[string]map[string]struct{}{},
+		info:                info,
+		tools:               map[string]tool{},
+		resources:           map[string]Resource{},
+		prompts:             map[string]Prompt{},
+		active:              map[activeRequestKey]*activeRequest{},
+		peers:               map[string]peer{},
+		modernSubscriptions: map[uint64]modernSubscription{},
+		tasks:               map[string]*taskRecord{},
+		subscriptions:       map[string]map[string]struct{}{},
 	}
 	server.info.Icons = cloneIcons(info.Icons)
 	for _, option := range options {
@@ -296,6 +366,7 @@ func (server *Server) registerTool(item tool) error {
 
 type tool struct {
 	name         string
+	title        string
 	description  string
 	inputSchema  map[string]any
 	outputSchema map[string]any
@@ -317,6 +388,7 @@ type ToolAnnotations struct {
 
 // ToolOptions configures optional metadata exposed in tools/list.
 type ToolOptions struct {
+	Title        string
 	Icons        []Icon
 	Annotations  *ToolAnnotations
 	OutputSchema map[string]any
@@ -384,7 +456,7 @@ func RegisterToolWithOptions[In json.Unmarshaler, Out json.Marshaler](server *Se
 		options.OutputSchema = mapsClone(options.OutputSchema)
 	}
 	return server.registerTool(tool{
-		name: name, description: description, inputSchema: schema,
+		name: name, title: options.Title, description: description, inputSchema: schema,
 		outputSchema: options.OutputSchema, annotations: options.Annotations, icons: options.Icons, taskSupport: options.TaskSupport,
 		call: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			value := reflect.New(typeOfInput.Elem()).Interface()
@@ -419,7 +491,14 @@ func schemaFor(value reflect.Type) (map[string]any, error) {
 	if value.Kind() != reflect.Pointer || value.Elem().Kind() != reflect.Struct {
 		return nil, errors.New("model must be a pointer to struct")
 	}
-	return schemaForType(value, map[reflect.Type]bool{})
+	schema, err := schemaForType(value, map[reflect.Type]bool{})
+	if err != nil {
+		return nil, err
+	}
+	if err := validateToolHeaderAnnotations(schema); err != nil {
+		return nil, err
+	}
+	return schema, nil
 }
 
 func schemaForStruct(value reflect.Type, visiting map[reflect.Type]bool) (map[string]any, error) {
@@ -444,6 +523,9 @@ func schemaForStruct(value reflect.Type, visiting map[reflect.Type]bool) (map[st
 		}
 		if description := tagDescription(field.Tag.Get("mcp")); description != "" {
 			property["description"] = description
+		}
+		if header, exists := tagValue(field.Tag.Get("mcp"), "header"); exists {
+			property["x-mcp-header"] = header
 		}
 		properties[name] = property
 		optional := false
@@ -495,12 +577,91 @@ func schemaForType(value reflect.Type, visiting map[reflect.Type]bool) (map[stri
 }
 
 func tagDescription(tag string) string {
+	description, _ := tagValue(tag, "description")
+	return description
+}
+
+func tagValue(tag, key string) (string, bool) {
 	for _, item := range strings.Split(tag, ",") {
-		if description, ok := strings.CutPrefix(item, "description="); ok {
-			return description
+		name, value, found := strings.Cut(item, "=")
+		if found && name == key {
+			return value, true
 		}
 	}
-	return ""
+	return "", false
+}
+
+func validateToolHeaderAnnotations(schema map[string]any) error {
+	return visitToolHeaderSchema(schema, true, map[string]struct{}{})
+}
+
+func visitToolHeaderSchema(value any, reachable bool, seen map[string]struct{}) error {
+	switch item := value.(type) {
+	case map[string]any:
+		if err := validateToolHeaderAnnotation(item, reachable, seen); err != nil {
+			return err
+		}
+		return visitToolHeaderSchemaChildren(item, reachable, seen)
+	case []any:
+		for _, child := range item {
+			if err := visitToolHeaderSchema(child, false, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateToolHeaderAnnotation(schema map[string]any, reachable bool, seen map[string]struct{}) error {
+	rawName, exists := schema["x-mcp-header"]
+	if !exists {
+		return nil
+	}
+	name, nameOK := rawName.(string)
+	kind, typeOK := schema["type"].(string)
+	if !reachable || !nameOK || !validHeaderFieldName(name) || !typeOK || kind != "string" && kind != "integer" && kind != "boolean" {
+		return errors.New("mcp: invalid x-mcp-header annotation")
+	}
+	key := strings.ToLower(name)
+	if _, duplicate := seen[key]; duplicate {
+		return errors.New("mcp: duplicate x-mcp-header annotation")
+	}
+	seen[key] = struct{}{}
+	return nil
+}
+
+func visitToolHeaderSchemaChildren(schema map[string]any, reachable bool, seen map[string]struct{}) error {
+	for key, child := range schema {
+		if key == "properties" {
+			properties, ok := child.(map[string]any)
+			if !ok {
+				return errors.New("mcp: invalid input schema properties")
+			}
+			for _, property := range properties {
+				if err := visitToolHeaderSchema(property, reachable, seen); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := visitToolHeaderSchema(child, false, seen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validHeaderFieldName(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, char := range []byte(value) {
+		if char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(char)) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func sortedKeys[T any](items map[string]T) []string {

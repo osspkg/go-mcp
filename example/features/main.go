@@ -3,8 +3,8 @@
  *  Use of this source code is governed by a BSD 3-Clause license that can be found in the LICENSE file.
  */
 
-// Package main demonstrates capability metadata, tool annotations, icons,
-// output schemas, progress, logging, and server-initiated client calls.
+// Package main demonstrates modern metadata, tool annotations, icons, output
+// schemas, progress, logging, and a legacy server-initiated client call.
 package main
 
 import (
@@ -29,7 +29,7 @@ func main() {
 		Name:        "features-example",
 		Title:       "MCP Features Example",
 		Version:     "1.0.0",
-		Description: "Demonstrates MCP 2025-11-25 metadata and notifications.",
+		Description: "Demonstrates MCP 2026-07-28 metadata and request notifications.",
 		Icons:       []mcp.Icon{{Src: "https://example.test/mcp.svg", MIMEType: "image/svg+xml", Sizes: []string{"any"}}},
 	}, mcp.WithCapabilities(map[string]any{
 		"experimental": map[string]any{

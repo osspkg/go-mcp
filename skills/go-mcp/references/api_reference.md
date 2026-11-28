@@ -1,8 +1,8 @@
 # go-mcp API reference
 
 Use this reference when implementing protocol behavior or choosing public
-APIs. The module path is `go.osspkg.com/mcp` and the supported MCP revision is
-`2025-11-25`.
+APIs. The module path is `go.osspkg.com/mcp`; the modern MCP revision is
+`2026-07-28`, with compatibility for legacy `2025-11-25` clients.
 
 ## Package boundaries
 
@@ -29,8 +29,9 @@ server, err := mcp.New(mcp.ServerInfo{
 ```
 
 `ServerInfo` may also include a title, description, website URL, and icon
-descriptors. `WithCapabilities` adds application-specific capability fields;
-the runtime derives standard catalog, logging, and task capabilities.
+descriptors. `WithCapabilities` adds application-specific capability fields.
+The runtime derives modern catalog capabilities and legacy logging/Tasks
+capabilities from registered features.
 
 Use it for experimental or vendor-defined capabilities, or to override a
 top-level standard capability:
@@ -41,9 +42,8 @@ mcp.WithCapabilities(map[string]any{
 })
 ```
 
-The map is copied at construction. During `initialize`, built-in capability
-defaults are added only for missing top-level keys; supplied values are kept
-as-is rather than deep-merged.
+The map is copied at construction. Modern servers advertise capabilities from
+`server/discover`; legacy servers advertise them from `initialize`.
 
 Register every catalog item before starting a transport. The first request
 seals the registry, after which registration returns `mcp.ErrStarted`.
@@ -96,6 +96,7 @@ Schema rules are intentionally small and deterministic:
 - `json:"-"` omits a field;
 - fields without `omitempty` are in `required`;
 - `mcp:"description=..."` adds a property description;
+- `mcp:"header=Region"` marks a string, integer, or boolean input for modern HTTP `Mcp-Param-Region` mirroring and server-side validation;
 - scalar, pointer, struct, slice, and array shapes are supported by the local
   schema generator; unsupported shapes fail at registration;
 - tool results become both `structuredContent` and JSON text content.
@@ -125,17 +126,20 @@ JSON-RPC response uses safe messages/codes; HTTP transports additionally use
 
 ## Protocol surface
 
-The dispatcher implements `initialize`, `ping`, `tools/list`, `tools/call`,
+The modern dispatcher implements `server/discover`, `tools/list`, `tools/call`,
 `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`,
-`prompts/get`, subscriptions, logging, and Tasks. Malformed JSON-RPC, invalid
-params, unknown methods, and missing catalog entries produce safe JSON-RPC
-errors rather than panics or implementation details.
+`prompts/get`, `subscriptions/listen`, and MRTR. The legacy dispatcher also
+supports `initialize`, `ping`, logging, resource subscriptions, and Tasks.
+Modern successful results include `resultType`; cacheable results also include
+`ttlMs` and `cacheScope`. Malformed JSON-RPC, invalid params, unknown methods,
+and missing catalog entries produce safe errors.
 
-The core also exposes `RequestFromContext` for typed handlers. A request's
-`Notify` and `Call` callbacks support progress/logging notifications and
-server-initiated sampling, roots, and elicitation requests. Use
-`RegisterToolWithOptions` for tool annotations, icons, `outputSchema`, and
-task support.
+The core also exposes `RequestFromContext` for typed handlers. Modern
+`Request.SendNotification` supports request-scoped progress and log messages;
+client input is represented by `InputRequiredError` and returned through MRTR.
+Legacy request `Call` callbacks support server-initiated sampling, roots, and
+elicitation. Use `RegisterToolWithOptions` for tool annotations, icons,
+`outputSchema`, and legacy task support.
 
 ## Client API
 
@@ -143,14 +147,19 @@ task support.
 `NewCommandTransport`, `NewStdioTransport`, `NewHTTPTransport`, and
 `NewSSETransport`. `NewCommandTransport` starts a child process lazily and
 terminates it with the client context; command creation and startup failures
-are returned by `Client.Start`. Call `Start`
-with a lifecycle context, then `Initialize`; catalog helpers expose tools,
-resources, prompts, logging, and Tasks. `OnRequest` is required for server-
-initiated `roots/list`, `sampling/createMessage`, or `elicitation/create`, and
-`OnNotification` handles progress, logging, and list-changed notifications.
+are returned by `Client.Start`. Call `Start` with a lifecycle context, then
+`Connect`; catalog helpers expose tools, resources, and prompts. `Connect` uses
+modern discovery and falls back to the legacy `Initialize` handshake when the
+server is older. Use explicit `Initialize` only when selecting the legacy era.
+`CallToolWithInputs`, `ReadResourceWithInputs`, and `GetPromptWithInputs` retry
+MRTR requests; `Listen` opens modern subscriptions. Legacy Task helpers and
+`OnRequest` handlers for `roots/list`, `sampling/createMessage`, or
+`elicitation/create` remain available. `OnNotification` handles request-scoped
+notifications and legacy list-changed notifications.
 The package has no authentication or TLS policy and uses only the standard
 library.
 
 For transport details, consult the official
-[MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+[MCP 2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/index),
+the [legacy 2025-11-25 transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports),
 and the repository's [lifecycle reference](lifecycle.md).

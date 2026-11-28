@@ -4,9 +4,9 @@
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 [![Go Reference](https://pkg.go.dev/badge/go.osspkg.com/mcp.svg)](https://pkg.go.dev/go.osspkg.com/mcp)
 
-`go-mcp` is a Go library for creating Model Context Protocol
-servers compatible with MCP `2025-11-25`. It supports newline-delimited stdio,
-Streamable HTTP, and legacy HTTP+SSE.
+`go-mcp` is a Go library for creating Model Context Protocol servers compatible
+with MCP `2026-07-28`, while retaining the `2025-11-25` legacy protocol era. It
+supports newline-delimited stdio, Streamable HTTP, and legacy HTTP+SSE.
 
 See [DOC.md](DOC.md) for the complete English API reference, lifecycle details,
 and developer use cases. A Russian version is available in
@@ -28,14 +28,16 @@ and developer use cases. A Russian version is available in
 
 ## Features
 
-- MCP revision 2025-11-25 and JSON-RPC 2.0.
+- MCP revision 2026-07-28 and JSON-RPC 2.0, with 2025-11-25 legacy support.
 - Typed tools with JSON Schema generated from Go structs and tags.
 - Tool annotations, icons, and output schemas via `RegisterToolWithOptions`.
 - Static and dynamic resources, resource templates, and prompts.
-- Client features for sampling, roots, elicitation, progress, logging, and
-  cancellation.
-- Experimental durable Tasks with polling and deferred results.
-- Stdio, bidirectional Streamable HTTP, and legacy SSE transports.
+- Modern per-request metadata, discovery, result types, multi-round-trip input,
+  and filtered change subscriptions.
+- Legacy client features for sampling, roots, elicitation, logging, and
+  experimental durable Tasks.
+- Stdio, stateless Streamable HTTP, legacy session-based Streamable HTTP, and
+  legacy SSE transports.
 - Strict JSON-RPC request validation, bounded stdio framing, and optional request observers.
 - Shared middleware pipeline with authorization errors mapped to protocol and
   HTTP status codes.
@@ -54,14 +56,16 @@ go get go.osspkg.com/mcp
 - [Russian API and developer guide](DOC.ru.md)
 - [go-mcp development skill](skills/go-mcp/SKILL.md)
 - [Runnable examples](example/README.md)
-- [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+- [MCP 2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/index)
+- [MCP 2025-11-25 transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ## Quick start
 
 ### Typed tools
 
 Generate standard JSON interfaces with easyjson. `json` tags define the wire
-name and whether a field is optional; `mcp` supplies the schema description.
+name and whether a field is optional; `mcp` supplies schema descriptions and
+can mark primitive inputs for modern HTTP header mirroring with `header=...`.
 
 ```go
 //go:generate go run github.com/mailru/easyjson/easyjson models.go
@@ -124,11 +128,13 @@ transport := mcphttp.NewTransport(mcphttp.Config{
 err := server.Run(transport)
 ```
 
-The transport serves `POST /mcp` and performs graceful HTTP shutdown when
-`Run` receives a stop signal. It also serves `GET /mcp` as an SSE stream with
-bounded event history and `Last-Event-ID` resumption. Set `AllowedOrigins` to
-the exact origins accepted by the endpoint; non-empty unlisted origins receive
-HTTP 403.
+Modern clients send one stateless `POST /mcp` per request with protocol
+metadata and mirrored method headers. Requests may return JSON or a
+request-scoped SSE stream; accepted notifications return `202 Accepted` with
+an empty body. Long-lived change events use `subscriptions/listen`. The
+2025-11-25 compatibility path retains session headers, `GET /mcp`, and
+`Last-Event-ID` resumption. Set `AllowedOrigins` to the exact origins accepted
+by the endpoint; non-empty unlisted origins receive HTTP 403.
 
 Server-to-client features use `RequestFromContext(ctx)` inside a typed handler:
 
@@ -196,17 +202,18 @@ err := server.RunContext(ctx, transport)
 
 ## Client
 
-The `go.osspkg.com/mcp/client` package is a client for all three
-transports. It performs the MCP handshake, lists and calls tools, reads
-resources, renders prompts, polls Tasks, and dispatches server-initiated
-requests to registered handlers.
+The `go.osspkg.com/mcp/client` package connects to modern and legacy servers
+over the supported transports. `Connect` discovers the modern protocol and
+falls back to the legacy initialize handshake when needed. Typed helpers list
+and call tools, read resources, and render prompts; Task helpers and
+server-initiated request handlers apply to the legacy protocol era.
 
 ```go
 transport, _ := client.NewHTTPTransport("http://127.0.0.1:8080/mcp", client.HTTPConfig{})
 mcpClient, _ := client.New(transport)
 defer mcpClient.Close()
 _ = mcpClient.Start(ctx)
-_, _ = mcpClient.Initialize(ctx, client.InitializeParams{})
+_ = mcpClient.Connect(ctx)
 tools, _ := mcpClient.ListTools(ctx)
 if len(tools.Tools) > 0 {
     _, _ = mcpClient.CallTool(ctx, tools.Tools[0].Name, map[string]any{}, nil)
@@ -218,8 +225,9 @@ Use `client.NewCommandTransport` to launch a child-process stdio server,
 `client.NewSSETransport` for legacy `/sse` endpoints. Register
 `OnRequest("sampling/createMessage", ...)`, `OnRequest("roots/list", ...)`, or
 `OnRequest("elicitation/create", ...)` before making calls that can trigger
-server-to-client requests; use `OnNotification` for progress, logging, and
-list-changed events.
+legacy server-to-client requests; modern input uses MRTR and change streams use
+`subscriptions/listen`. Use `OnNotification` for request-scoped and legacy
+notifications.
 
 ## Configuration
 

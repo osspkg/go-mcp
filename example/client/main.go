@@ -63,12 +63,11 @@ func main() {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return
 	}
-	initialized, err := mcpClient.Initialize(ctx, client.InitializeParams{})
-	if err != nil {
+	if err := mcpClient.Connect(ctx); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return
 	}
-	fmt.Printf("connected to %s %s (protocol %s)\n", initialized.ServerInfo.Name, initialized.ServerInfo.Version, initialized.ProtocolVersion)
+	fmt.Println("connected to MCP server")
 
 	tools, err := mcpClient.ListTools(ctx)
 	if err != nil {
@@ -79,7 +78,16 @@ func main() {
 	if len(tools.Tools) == 0 {
 		return
 	}
-	call, err := mcpClient.CallTool(ctx, tools.Tools[0].Name, map[string]any{}, nil)
+	toolName := tools.Tools[0].Name
+	arguments := map[string]any{}
+	for _, tool := range tools.Tools {
+		if tool.Name == "greet" {
+			toolName = tool.Name
+			arguments = map[string]any{"name": "Ada"}
+			break
+		}
+	}
+	call, err := mcpClient.CallTool(ctx, toolName, arguments, nil)
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return

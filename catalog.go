@@ -12,14 +12,18 @@ import (
 	"strings"
 )
 
-// Resource is a static MCP resource.
+// Resource is a static MCP resource. Set Text for text content or Blob for
+// binary content; Blob is base64-encoded when sent on the wire.
 type Resource struct {
-	URI         string `json:"uri"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	MIMEType    string `json:"mimeType,omitempty"`
-	Text        string `json:"text,omitempty"`
-	Icons       []Icon `json:"icons,omitempty"`
+	URI         string         `json:"uri"`
+	Name        string         `json:"name"`
+	Title       string         `json:"title,omitempty"`
+	Description string         `json:"description,omitempty"`
+	MIMEType    string         `json:"mimeType,omitempty"`
+	Text        string         `json:"text,omitempty"`
+	Blob        []byte         `json:"-"`
+	Annotations map[string]any `json:"annotations,omitempty"`
+	Icons       []Icon         `json:"icons,omitempty"`
 }
 
 // ResourceRequest identifies a dynamic resource request.
@@ -35,9 +39,11 @@ type ResourceHandler func(context.Context, ResourceRequest) (Resource, error)
 type ResourceTemplate struct {
 	URITemplate string          `json:"uriTemplate"`
 	Name        string          `json:"name"`
+	Title       string          `json:"title,omitempty"`
 	Description string          `json:"description,omitempty"`
 	MIMEType    string          `json:"mimeType,omitempty"`
 	Handler     ResourceHandler `json:"-"`
+	Annotations map[string]any  `json:"annotations,omitempty"`
 	Icons       []Icon          `json:"icons,omitempty"`
 }
 
@@ -55,6 +61,10 @@ func (server *Server) RegisterResource(resource Resource) error {
 		return fmt.Errorf("mcp: duplicate resource %q", resource.URI)
 	}
 	resource.Icons = cloneIcons(resource.Icons)
+	if resource.Blob != nil {
+		resource.Blob = append([]byte{}, resource.Blob...)
+	}
+	resource.Annotations = mapsClone(resource.Annotations)
 	server.resources[resource.URI] = resource
 	return nil
 }
@@ -78,6 +88,7 @@ func (server *Server) RegisterResourceTemplate(template ResourceTemplate) error 
 		}
 	}
 	template.Icons = cloneIcons(template.Icons)
+	template.Annotations = mapsClone(template.Annotations)
 	server.templates = append(server.templates, template)
 	return nil
 }
@@ -99,10 +110,12 @@ func validTemplate(template string) bool {
 	return true
 }
 
-// PromptMessage is one message returned by a prompt.
+// PromptMessage is one message returned by a prompt. Text keeps the concise
+// text-only API; Content accepts any valid MCP content block for richer prompts.
 type PromptMessage struct {
-	Role string `json:"role"`
-	Text string `json:"text"`
+	Role    string `json:"role"`
+	Text    string `json:"-"`
+	Content any    `json:"-"`
 }
 
 // PromptArgument describes a prompt argument.
@@ -115,6 +128,7 @@ type PromptArgument struct {
 // Prompt is an MCP prompt. Handler is optional for static prompts.
 type Prompt struct {
 	Name        string           `json:"name"`
+	Title       string           `json:"title,omitempty"`
 	Description string           `json:"description,omitempty"`
 	Arguments   []PromptArgument `json:"arguments,omitempty"`
 	Messages    []PromptMessage  `json:"-"`

@@ -17,8 +17,10 @@ porting comparison.
 - Generated model serialization uses `github.com/mailru/easyjson`; all other runtime code remains standard-library-only. Do not add YAML,
   HTTP, JSON-RPC, logging, or signal dependencies; the repository implements
   those boundaries with the standard library.
-- Target MCP revision is `2025-11-25`. Streamable HTTP is the primary remote
-  transport; SSE is legacy compatibility; stdio is newline-delimited JSON-RPC.
+- Target MCP revision is `2026-07-28` for modern requests and preserve
+  `2025-11-25` as the initialize-based legacy era. Modern Streamable HTTP is
+  stateless POST; SSE and the 2025 session-based HTTP flow are compatibility
+  paths; stdio is newline-delimited JSON-RPC.
 - Keep the core package transport-independent. Transport packages may import
   `mcp`, but `mcp` must not import `mcp/stdio`, `mcp/http`, or `mcp/sse`.
 - Register tools, resources, templates, and prompts before the first request.
@@ -45,14 +47,21 @@ porting comparison.
   both are enabled through that adapter.
 - Use `go.osspkg.com/mcp/client` when an application must consume a server:
   start `client.NewHTTPTransport`, `client.NewCommandTransport`,
-  `client.NewStdioTransport`, or `client.NewSSETransport`, complete
-  `Initialize`, then use the typed catalog and task helpers. Register
-  `OnRequest` handlers for server-initiated roots, sampling, or elicitation
-  before invoking tools.
+  `client.NewStdioTransport`, or `client.NewSSETransport`, then call `Connect`
+  before using the catalog. Connect discovers modern servers and falls back to
+  the legacy `Initialize` handshake. Modern client input uses MRTR results and
+  `subscriptions/listen`; Task helpers and `OnRequest` handlers for server-
+  initiated roots, sampling, or elicitation apply to the legacy protocol era.
+- Modern successful results require `resultType`; cacheable results require
+  `ttlMs` and `cacheScope`. HTTP requests mirror protocol version and method
+  metadata into required headers, and accepted notifications return 202 with
+  no body.
 - Typed tools use `RegisterTool[In, Out]` inference. `In` and `Out` are
   pointers to structs implementing `json.Unmarshaler` and `json.Marshaler`.
   `json` tags define wire names and required fields (`omitempty` makes a field
-  optional); `mcp:"description=..."` populates schema descriptions.
+  optional); `mcp:"description=..."` populates schema descriptions, and
+  `mcp:"header=..."` opts a primitive tool input into modern HTTP header
+  mirroring and validation.
 - Middleware wraps every MCP method, including `initialize` and listings.
   HTTP/SSE headers are available in `request.Meta.Headers`; map authorization
   failures to `mcp.ErrUnauthorized` or `mcp.ErrForbidden` instead of exposing

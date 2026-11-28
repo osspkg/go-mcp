@@ -47,6 +47,39 @@ func validLogLevel(level LogLevel) bool {
 	}
 }
 
+func logLevelOrder(level LogLevel) int {
+	const (
+		debugOrder = iota
+		infoOrder
+		noticeOrder
+		warningOrder
+		errorOrder
+		criticalOrder
+		alertOrder
+		emergencyOrder
+	)
+	switch level {
+	case LogLevelDebug:
+		return debugOrder
+	case LogLevelInfo:
+		return infoOrder
+	case LogLevelNotice:
+		return noticeOrder
+	case LogLevelWarning:
+		return warningOrder
+	case LogLevelError:
+		return errorOrder
+	case LogLevelCritical:
+		return criticalOrder
+	case LogLevelAlert:
+		return alertOrder
+	case LogLevelEmergency:
+		return emergencyOrder
+	default:
+		return -1
+	}
+}
+
 // SamplingMessage is a message sent to a client's sampling model.
 type SamplingMessage struct {
 	Role    string `json:"role"`
@@ -101,7 +134,8 @@ type CreateMessageResult struct {
 	StopReason string `json:"stopReason,omitempty"`
 }
 
-// Sample asks the connected client to perform model sampling.
+// Sample asks a connected legacy client to perform model sampling. Modern
+// handlers should request sampling through an InputRequiredError MRTR result.
 func (request Request) Sample(ctx context.Context, params CreateMessageParams) (CreateMessageResult, error) {
 	var result CreateMessageResult
 	response, err := request.CallClient(ctx, "sampling/createMessage", params)
@@ -125,7 +159,8 @@ type ListRootsResult struct {
 	Roots []Root `json:"roots"`
 }
 
-// ListRoots asks the connected client for its roots.
+// ListRoots asks a connected legacy client for its roots. Modern handlers
+// should request roots through an InputRequiredError MRTR result.
 func (request Request) ListRoots(ctx context.Context) (ListRootsResult, error) {
 	var result ListRootsResult
 	response, err := request.CallClient(ctx, "roots/list", map[string]any{})
@@ -147,7 +182,10 @@ type ElicitRequest struct {
 	URL             string         `json:"url,omitempty"`
 }
 
-const elicitationModeForm = "form"
+const (
+	elicitationModeForm = "form"
+	elicitationModeURL  = "url"
+)
 
 // ElicitResult is the client's response to elicitation/create.
 type ElicitResult struct {
@@ -164,7 +202,8 @@ type URLElicitationRequiredError struct {
 
 func (err URLElicitationRequiredError) Error() string { return "mcp: URL elicitation required" }
 
-// Elicit asks a connected client for user input.
+// Elicit asks a connected legacy client for user input. Modern handlers should
+// request elicitation through an InputRequiredError MRTR result.
 func (request Request) Elicit(ctx context.Context, params ElicitRequest) (ElicitResult, error) {
 	var result ElicitResult
 	if params.Message == "" {
@@ -173,10 +212,10 @@ func (request Request) Elicit(ctx context.Context, params ElicitRequest) (Elicit
 	if params.Mode == "" {
 		params.Mode = elicitationModeForm
 	}
-	if params.Mode != "form" && params.Mode != "url" {
+	if params.Mode != elicitationModeForm && params.Mode != elicitationModeURL {
 		return result, errors.New("mcp: unsupported elicitation mode")
 	}
-	if params.Mode == "url" && (params.URL == "" || params.ElicitationID == "") {
+	if params.Mode == elicitationModeURL && (params.URL == "" || params.ElicitationID == "") {
 		return result, errors.New("mcp: URL elicitation requires elicitation ID and URL")
 	}
 	if params.Mode == elicitationModeForm && params.RequestedSchema == nil {
@@ -195,20 +234,37 @@ func (request Request) Elicit(ctx context.Context, params ElicitRequest) (Elicit
 // NotifyToolsListChanged sends the standard catalog-change notification to a
 // connected client.
 func (server *Server) NotifyToolsListChanged(ctx context.Context, sessionID string) error {
-	return server.NotifySession(ctx, sessionID, "notifications/tools/list_changed", map[string]any{})
+	return server.notifySubscribersOrSession(ctx, sessionID, "notifications/tools/list_changed", map[string]any{})
 }
 
 // NotifyResourcesListChanged sends the standard catalog-change notification.
 func (server *Server) NotifyResourcesListChanged(ctx context.Context, sessionID string) error {
-	return server.NotifySession(ctx, sessionID, "notifications/resources/list_changed", map[string]any{})
+	return server.notifySubscribersOrSession(ctx, sessionID, "notifications/resources/list_changed", map[string]any{})
 }
 
 // NotifyPromptsListChanged sends the standard catalog-change notification.
 func (server *Server) NotifyPromptsListChanged(ctx context.Context, sessionID string) error {
-	return server.NotifySession(ctx, sessionID, "notifications/prompts/list_changed", map[string]any{})
+	return server.notifySubscribersOrSession(ctx, sessionID, "notifications/prompts/list_changed", map[string]any{})
 }
 
-// NotifyTaskStatus sends an optional durable-task status notification.
+func (server *Server) notifySubscribersOrSession(ctx context.Context, sessionID, method string, params any) error {
+	count, err := server.notifyModern(ctx, method, params)
+	if sessionID != "" {
+		if legacyErr := server.NotifySession(ctx, sessionID, method, params); err == nil {
+			err = legacyErr
+		}
+		return err
+	}
+	if count == 0 {
+		if sessionID == "" {
+			return nil
+		}
+		return server.NotifySession(ctx, sessionID, method, params)
+	}
+	return err
+}
+
+// NotifyTaskStatus sends an optional legacy durable-task status notification.
 func (server *Server) NotifyTaskStatus(ctx context.Context, sessionID string, task Task) error {
 	return server.NotifySession(ctx, sessionID, "notifications/tasks/status", task)
 }
@@ -218,8 +274,12 @@ func (server *Server) NotifyResourceUpdated(ctx context.Context, sessionID, uri 
 	if uri == "" {
 		return errors.New("mcp: resource URI is required")
 	}
+	_, modernErr := server.notifyModern(ctx, "notifications/resources/updated", map[string]any{"uri": uri})
 	if sessionID != "" {
-		return server.NotifySession(ctx, sessionID, "notifications/resources/updated", map[string]any{"uri": uri}) //nolint:goconst // protocol field name
+		if legacyErr := server.NotifySession(ctx, sessionID, "notifications/resources/updated", map[string]any{"uri": uri}); modernErr == nil {
+			modernErr = legacyErr
+		}
+		return modernErr
 	}
 	server.mu.RLock()
 	sessions := make([]string, 0, len(server.subscriptions))
@@ -235,7 +295,10 @@ func (server *Server) NotifyResourceUpdated(ctx context.Context, sessionID, uri 
 			firstErr = err
 		}
 	}
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	return modernErr
 }
 
 func (server *Server) subscribe(sessionID, uri string) {

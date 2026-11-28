@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,22 +23,41 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"go.osspkg.com/mcp"
 	"go.osspkg.com/mcp/sse"
 )
 
 const (
-	defaultMaxBodyBytes int64 = 1 << 20
-	defaultSessionTTL         = 30 * time.Minute
-	defaultReadTimeout        = 15 * time.Second
-	defaultWriteTimeout       = 30 * time.Second
-	defaultIdleTimeout        = 60 * time.Second
-	defaultMaxSessions        = 256
-	streamEventLimit          = 128
-	sessionIDBytes            = 24
-	shutdownTimeout           = 5 * time.Second
+	modernProtocolVersion         = "2026-07-28"
+	legacyProtocolVersion         = "2025-11-25"
+	modernEventQueueSize          = 16
+	modernKeepAliveInterval       = 15 * time.Second
+	defaultMaxBodyBytes     int64 = 1 << 20
+	defaultSessionTTL             = 30 * time.Minute
+	defaultReadTimeout            = 15 * time.Second
+	defaultWriteTimeout           = 30 * time.Second
+	defaultIdleTimeout            = 60 * time.Second
+	defaultMaxSessions            = 256
+	streamEventLimit              = 128
+	sessionIDBytes                = 24
+	shutdownTimeout               = 5 * time.Second
 )
+
+var errHandlerClosed = errors.New("mcp/http: handler closed")
+
+type protocolHTTPError struct {
+	status  int
+	code    int
+	message string
+	data    any
+}
+
+type modernRequestMetadata struct {
+	method string
+	name   string
+}
 
 // Config configures a Streamable HTTP handler.
 type Config struct {
@@ -127,6 +147,13 @@ func (transport *Transport) Serve(ctx context.Context, server *mcp.Server) error
 	}
 	serveCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	go func() {
+		<-serveCtx.Done()
+		handler.Close()
+		if legacy != nil {
+			legacy.Close()
+		}
+	}()
 	httpServer := Server(serveCtx, ServerConfig{Address: config.Address, Handler: mux, ReadTimeout: config.ReadTimeout, WriteTimeout: config.WriteTimeout, IdleTimeout: config.IdleTimeout})
 	err = httpServer.ListenAndServe()
 	if errors.Is(err, stdhttp.ErrServerClosed) {
@@ -137,11 +164,19 @@ func (transport *Transport) Serve(ctx context.Context, server *mcp.Server) error
 
 // Handler serves Streamable HTTP requests at Config.Path.
 type Handler struct {
-	server   *mcp.Server
-	config   Config
-	mu       sync.Mutex
-	sessions map[string]*httpSession
-	closed   bool
+	server     *mcp.Server
+	config     Config
+	mu         sync.Mutex
+	sessions   map[string]*httpSession
+	streams    map[uint64]context.CancelCauseFunc
+	nextStream uint64
+	closed     bool
+}
+
+type modernStream struct {
+	id     uint64
+	ctx    context.Context
+	cancel context.CancelCauseFunc
 }
 
 type streamEvent struct {
@@ -176,7 +211,7 @@ func NewHandler(server *mcp.Server, config Config) (*Handler, error) {
 		config.MaxSessions = defaultMaxSessions
 	}
 	config.AllowedOrigins = slices.Clone(config.AllowedOrigins)
-	return &Handler{server: server, config: config, sessions: map[string]*httpSession{}}, nil
+	return &Handler{server: server, config: config, sessions: map[string]*httpSession{}, streams: map[uint64]context.CancelCauseFunc{}}, nil
 }
 
 // Close terminates all Streamable HTTP sessions and releases their peer
@@ -191,16 +226,31 @@ func (handler *Handler) Close() {
 		return
 	}
 	handler.closed = true
+	streamCancels := make([]context.CancelCauseFunc, 0, len(handler.streams))
+	for id, cancel := range handler.streams {
+		delete(handler.streams, id)
+		streamCancels = append(streamCancels, cancel)
+	}
 	for id, session := range handler.sessions {
 		delete(handler.sessions, id)
 		close(session.done)
 		handler.server.UnregisterPeer(id)
 	}
 	handler.mu.Unlock()
+	for _, cancel := range streamCancels {
+		cancel(errHandlerClosed)
+	}
 }
 
 // ServeHTTP implements net/http.Handler.
-func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
+func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhttp.Request) { //nolint:gocyclo,nestif,revive // HTTP routing keeps version, origin, and response contracts in one dispatch
+	handler.mu.Lock()
+	closed := handler.closed
+	handler.mu.Unlock()
+	if closed {
+		stdhttp.Error(writer, "handler closed", stdhttp.StatusServiceUnavailable)
+		return
+	}
 	if request.URL.Path != handler.config.Path {
 		stdhttp.NotFound(writer, request)
 		return
@@ -210,6 +260,11 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 		return
 	}
 	if request.Method == stdhttp.MethodGet {
+		if request.Header.Get("MCP-Protocol-Version") == modernProtocolVersion {
+			writer.Header().Set("Allow", "POST")
+			stdhttp.Error(writer, "method not allowed", stdhttp.StatusMethodNotAllowed)
+			return
+		}
 		if accept := request.Header.Get("Accept"); accept != "" && !strings.Contains(accept, "text/event-stream") {
 			stdhttp.Error(writer, "client must accept text/event-stream", stdhttp.StatusNotAcceptable)
 			return
@@ -233,7 +288,59 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 		return
 	}
 	sessionID := request.Header.Get("Mcp-Session-Id")
-	if sessionID == "" && !isInitialize(payload) {
+	protocolVersion, _ := singleHeaderValue(request.Header, "MCP-Protocol-Version")
+	if len(request.Header.Values("MCP-Protocol-Version")) > 1 {
+		writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32020, message: "MCP-Protocol-Version must have exactly one value"})
+		return
+	}
+	bodyVersion, hasBodyVersion := requestMetadataProtocolVersion(payload)
+	modernMetadata := hasModernMetadataKeys(payload)
+	if protocolVersion == "" && modernMetadata {
+		writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32020, message: "MCP-Protocol-Version header is required for modern requests"})
+		return
+	}
+	if protocolVersion != "" && modernMetadata && (!hasBodyVersion || bodyVersion != protocolVersion) {
+		writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32020, message: "MCP-Protocol-Version does not match request metadata"})
+		return
+	}
+	if protocolVersion != "" && protocolVersion != modernProtocolVersion && protocolVersion != legacyProtocolVersion {
+		writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32022, message: "Unsupported protocol version", data: map[string]any{"supported": []string{modernProtocolVersion, legacyProtocolVersion}, "requested": protocolVersion}})
+		return
+	}
+	modern := protocolVersion == modernProtocolVersion || modernMetadata
+	//nolint:nestif // modern request validation applies several required header and metadata checks
+	if modern {
+		// Modern requests are stateless. Ignore any legacy session header.
+		sessionID = ""
+		if !json.Valid(payload) {
+			writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32700, message: "parse error"})
+			return
+		}
+		if isRPCResponse(payload) {
+			writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32600, message: "clients must not send JSON-RPC responses"})
+			return
+		}
+		if !isRPCNotification(payload) {
+			metadata, ok := modernRequestHeaders(payload)
+			headerMethod, methodPresent := singleHeaderValue(request.Header, "Mcp-Method")
+			if !ok || !methodPresent || headerMethod != metadata.method {
+				writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32020, message: "Mcp-Method does not match request"})
+				return
+			}
+			if metadata.name != "" {
+				headerName, namePresent := singleHeaderValue(request.Header, "Mcp-Name")
+				decodedName, validName := decodeHeaderValue(headerName)
+				if !namePresent || !validName || decodedName != metadata.name {
+					writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32020, message: "Mcp-Name does not match request"})
+					return
+				}
+			}
+			if !hasModernMetadata(payload) {
+				writeProtocolHTTPError(writer, payload, protocolHTTPError{status: stdhttp.StatusBadRequest, code: -32602, message: "modern request metadata is required"})
+				return
+			}
+		}
+	} else if sessionID == "" && !isInitialize(payload) {
 		stdhttp.Error(writer, "Mcp-Session-Id is required", stdhttp.StatusBadRequest)
 		return
 	}
@@ -249,10 +356,14 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 		writer.WriteHeader(stdhttp.StatusAccepted)
 		return
 	}
-	meta := mcp.RequestMeta{Transport: "http", Headers: headers(request.Header), SessionID: sessionID}
+	meta := mcp.RequestMeta{Transport: "http", Headers: headers(request.Header), ParameterHeaders: parameterHeaders(request.Header), SessionID: sessionID}
 	if sessionID != "" {
 		meta.Notify = handler.sendNotification(sessionID)
 		meta.Call = handler.callClient(sessionID)
+	}
+	if modern {
+		handler.serveModernPost(writer, request, payload, meta)
+		return
 	}
 	response, err := handler.server.ServeJSON(request.Context(), payload, meta)
 	if errors.Is(err, mcp.ErrUnauthorized) || bytes.Contains(response, []byte(`"code":-32001`)) {
@@ -271,6 +382,10 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 		stdhttp.Error(writer, "internal error", stdhttp.StatusInternalServerError)
 		return
 	}
+	if isRPCNotification(payload) {
+		writer.WriteHeader(stdhttp.StatusAccepted)
+		return
+	}
 	if sessionID == "" && isInitialize(payload) {
 		sessionID, err = handler.newSession()
 		if err != nil {
@@ -284,6 +399,210 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 	if response != nil {
 		_, _ = writer.Write(response)
 	}
+}
+
+func singleHeaderValue(header stdhttp.Header, name string) (string, bool) {
+	values := header.Values(name)
+	if len(values) != 1 {
+		return "", false
+	}
+	return values[0], true
+}
+
+func (handler *Handler) serveModernPost(writer stdhttp.ResponseWriter, request *stdhttp.Request, payload []byte, meta mcp.RequestMeta) { //nolint:contextcheck,gocyclo,nestif,revive // request context owns stream lifetime; the loop orders response events
+	stream, err := handler.beginModernStream(request.Context())
+	if err != nil {
+		stdhttp.Error(writer, "handler closed", stdhttp.StatusServiceUnavailable)
+		return
+	}
+	defer handler.endModernStream(stream.id, stream.cancel)
+	streamCtx := stream.ctx
+	events := make(chan []byte, modernEventQueueSize)
+	meta.Notify = func(ctx context.Context, method string, params any) error {
+		if isRPCNotification(payload) {
+			return nil
+		}
+		message, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+		if err != nil {
+			return err
+		}
+		if method == "notifications/cancelled" {
+			select {
+			case events <- message:
+				return nil
+			case <-request.Context().Done():
+				return request.Context().Err()
+			}
+		}
+		select {
+		case events <- message:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-streamCtx.Done():
+			return context.Cause(streamCtx)
+		}
+	}
+	meta.Call = nil
+	type result struct {
+		response []byte
+		err      error
+	}
+	completed := make(chan result, 1)
+	go func() {
+		response, err := handler.server.ServeJSON(streamCtx, payload, meta)
+		completed <- result{response: response, err: err}
+	}()
+	streaming := false
+	var keepAlive <-chan time.Time
+	var keepAliveTicker *time.Ticker
+	defer func() {
+		if keepAliveTicker != nil {
+			keepAliveTicker.Stop()
+		}
+	}()
+	startStream := func() {
+		if streaming {
+			return
+		}
+		streaming = true
+		_ = stdhttp.NewResponseController(writer).SetWriteDeadline(time.Time{})
+		keepAliveTicker = time.NewTicker(modernKeepAliveInterval)
+		keepAlive = keepAliveTicker.C
+		writer.Header().Set("Content-Type", "text/event-stream")
+		writer.Header().Set("Cache-Control", "no-cache")
+		writer.Header().Set("X-Accel-Buffering", "no")
+	}
+	writeEvent := func(message []byte) {
+		startStream()
+		_, _ = fmt.Fprintf(writer, "event: message\ndata: %s\n\n", message)
+		if flusher, ok := writer.(stdhttp.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+	for {
+		select {
+		case event := <-events:
+			writeEvent(event)
+		case <-keepAlive:
+			_, _ = io.WriteString(writer, ": keep-alive\n\n")
+			if flusher, ok := writer.(stdhttp.Flusher); ok {
+				flusher.Flush()
+			}
+		case completedResult := <-completed:
+			if completedResult.err != nil {
+				switch {
+				case errors.Is(completedResult.err, mcp.ErrUnauthorized):
+					if !streaming {
+						stdhttp.Error(writer, "unauthorized", stdhttp.StatusUnauthorized)
+						return
+					}
+				case errors.Is(completedResult.err, mcp.ErrForbidden):
+					if !streaming {
+						stdhttp.Error(writer, "forbidden", stdhttp.StatusForbidden)
+						return
+					}
+				case !streaming:
+					stdhttp.Error(writer, "internal error", stdhttp.StatusInternalServerError)
+					return
+				}
+			}
+			if completedResult.response == nil {
+				if !streaming {
+					writer.WriteHeader(stdhttp.StatusAccepted)
+				}
+				return
+			}
+			if !streaming {
+				code := responseErrorCode(completedResult.response)
+				switch code {
+				case -32601:
+					writer.Header().Set("Content-Type", "application/json")
+					writer.WriteHeader(stdhttp.StatusNotFound)
+				case -32600, -32602, -32700, -32021, -32022, -32020:
+					writer.Header().Set("Content-Type", "application/json")
+					writer.WriteHeader(stdhttp.StatusBadRequest)
+				case -32001:
+					writer.Header().Set("Content-Type", "application/json")
+					writer.WriteHeader(stdhttp.StatusUnauthorized)
+				case -32003:
+					writer.Header().Set("Content-Type", "application/json")
+					writer.WriteHeader(stdhttp.StatusForbidden)
+				default:
+					writer.Header().Set("Content-Type", "application/json")
+					writer.WriteHeader(stdhttp.StatusOK)
+				}
+				_, _ = writer.Write(completedResult.response)
+			} else {
+				writeEvent(completedResult.response)
+			}
+			return
+		case <-request.Context().Done():
+			return
+		case <-streamCtx.Done():
+			if !errors.Is(context.Cause(streamCtx), errHandlerClosed) || !isModernListenRequest(payload) || request.Context().Err() != nil { //nolint:contextcheck // streamCtx is derived from request.Context
+				return
+			}
+			for {
+				select {
+				case event := <-events:
+					writeEvent(event)
+				default:
+					goto eventsDrained
+				}
+			}
+		eventsDrained:
+			completedResult := <-completed
+			for {
+				select {
+				case event := <-events:
+					writeEvent(event)
+				default:
+					goto finalEventsDrained
+				}
+			}
+		finalEventsDrained:
+			if completedResult.err == nil && completedResult.response != nil {
+				if streaming {
+					writeEvent(completedResult.response)
+				} else {
+					writer.Header().Set("Content-Type", "application/json")
+					writer.WriteHeader(stdhttp.StatusOK)
+					_, _ = writer.Write(completedResult.response)
+				}
+			}
+			return
+		}
+	}
+}
+
+func (handler *Handler) beginModernStream(parent context.Context) (modernStream, error) {
+	streamCtx, cancel := context.WithCancelCause(parent)
+	handler.mu.Lock()
+	if handler.closed {
+		handler.mu.Unlock()
+		cancel(errHandlerClosed)
+		return modernStream{}, errHandlerClosed
+	}
+	handler.nextStream++
+	id := handler.nextStream
+	handler.streams[id] = cancel
+	handler.mu.Unlock()
+	return modernStream{id: id, ctx: streamCtx, cancel: cancel}, nil
+}
+
+func (handler *Handler) endModernStream(id uint64, cancel context.CancelCauseFunc) {
+	handler.mu.Lock()
+	delete(handler.streams, id)
+	handler.mu.Unlock()
+	cancel(context.Canceled)
+}
+
+func isModernListenRequest(payload []byte) bool {
+	var request struct {
+		Method string `json:"method"`
+	}
+	return json.Unmarshal(payload, &request) == nil && request.Method == "subscriptions/listen"
 }
 
 func (handler *Handler) serveGET(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
@@ -566,11 +885,165 @@ func headers(input stdhttp.Header) map[string]string {
 	return result
 }
 
+func parameterHeaders(input stdhttp.Header) map[string][]string {
+	const prefix = "mcp-param-"
+	result := make(map[string][]string)
+	for name, values := range input {
+		lowerName := strings.ToLower(name)
+		if !strings.HasPrefix(lowerName, prefix) {
+			continue
+		}
+		key := strings.TrimPrefix(lowerName, prefix)
+		result[key] = append(result[key], values...)
+	}
+	return result
+}
+
 func isInitialize(payload []byte) bool {
 	var request struct {
 		Method string `json:"method"`
 	}
 	return json.Unmarshal(payload, &request) == nil && request.Method == "initialize"
+}
+
+func isRPCNotification(payload []byte) bool {
+	var request struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Method  string          `json:"method"`
+		ID      json.RawMessage `json:"id"`
+	}
+	return json.Unmarshal(payload, &request) == nil && request.JSONRPC == "2.0" && request.Method != "" && len(request.ID) == 0
+}
+
+func modernRequestHeaders(payload []byte) (modernRequestMetadata, bool) {
+	var request struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+			URI  string `json:"uri"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(payload, &request) != nil || request.Method == "" {
+		return modernRequestMetadata{}, false
+	}
+	method, name := request.Method, request.Params.Name
+	if method == "resources/read" {
+		name = request.Params.URI
+	}
+	if method == "tools/call" || method == "resources/read" || method == "prompts/get" {
+		if name == "" {
+			return modernRequestMetadata{}, false
+		}
+	}
+	return modernRequestMetadata{method: method, name: name}, true
+}
+
+func hasModernMetadata(payload []byte) bool {
+	version, ok := requestMetadataProtocolVersion(payload)
+	if !ok || version != "2026-07-28" {
+		return false
+	}
+	var request struct {
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(payload, &request) != nil || request.Params.Meta == nil {
+		return false
+	}
+	return request.Params.Meta["io.modelcontextprotocol/clientCapabilities"] != nil
+}
+
+func hasModernMetadataKeys(payload []byte) bool {
+	var request struct {
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(payload, &request) != nil || request.Params.Meta == nil {
+		return false
+	}
+	_, version := request.Params.Meta["io.modelcontextprotocol/protocolVersion"]
+	_, info := request.Params.Meta["io.modelcontextprotocol/clientInfo"]
+	_, capabilities := request.Params.Meta["io.modelcontextprotocol/clientCapabilities"]
+	return version || info || capabilities
+}
+
+func requestMetadataProtocolVersion(payload []byte) (string, bool) {
+	var request struct {
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(payload, &request) != nil || request.Params.Meta == nil {
+		return "", false
+	}
+	var version string
+	if json.Unmarshal(request.Params.Meta["io.modelcontextprotocol/protocolVersion"], &version) != nil {
+		return "", false
+	}
+	return version, true
+}
+
+func decodeHeaderValue(value string) (string, bool) {
+	const prefix, suffix = "=?base64?", "?="
+	hasPrefix := strings.HasPrefix(value, prefix)
+	hasSuffix := strings.HasSuffix(value, suffix)
+	if hasPrefix && hasSuffix {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(strings.TrimPrefix(value, prefix), suffix))
+		if err != nil || !utf8.Valid(decoded) {
+			return "", false
+		}
+		return string(decoded), true
+	}
+	if strings.Trim(value, " ") != value {
+		return "", false
+	}
+	for _, char := range []byte(value) {
+		if char < 0x20 || char > 0x7e {
+			return "", false
+		}
+	}
+	return value, true
+}
+
+func writeProtocolHTTPError(writer stdhttp.ResponseWriter, payload []byte, failure protocolHTTPError) {
+	var request struct {
+		ID json.RawMessage `json:"id,omitempty"`
+	}
+	_ = json.Unmarshal(payload, &request)
+	response, err := json.Marshal(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id,omitempty"`
+		Error   struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Data    any    `json:"data,omitempty"`
+		} `json:"error"`
+	}{JSONRPC: "2.0", ID: request.ID, Error: struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    any    `json:"data,omitempty"`
+	}{Code: failure.code, Message: failure.message, Data: failure.data}})
+	if err != nil {
+		stdhttp.Error(writer, "internal error", stdhttp.StatusInternalServerError)
+		return
+	}
+	writer.Header().Set("Content-Type", "application/json")
+	writer.WriteHeader(failure.status)
+	_, _ = writer.Write(response)
+}
+
+func responseErrorCode(payload []byte) int {
+	var response struct {
+		Error *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(payload, &response) != nil || response.Error == nil {
+		return 0
+	}
+	return response.Error.Code
 }
 
 // ServerConfig configures an HTTP server and graceful shutdown.

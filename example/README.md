@@ -21,25 +21,26 @@ go run ./example/client -- ./path/to/mcp-server --flag
 ## Examples
 
 - `stdio` — newline-delimited JSON-RPC over stdin/stdout.
-- `http` — Streamable HTTP on `POST /mcp` and resumable `GET /mcp` events.
+- `http` — stateless MCP 2026-07-28 on `POST /mcp`, with 2025-11-25 session and GET compatibility.
 - `sse` — legacy SSE on `/sse` and `/message`.
 - `middleware` — `Authorization` header validation.
 - `config-env` — configuration from `MCP_*` environment variables.
 - `config-yaml` — configuration from a flat YAML file.
-- `features` — capabilities, tool annotations, icons, output schema, progress, logging, roots, sampling, and elicitation.
-- `tasks` — task-augmented tool execution with cancellation and polling.
+- `features` — modern metadata, tool annotations, icons, output schema, progress, and logging; roots/sampling/elicitation are legacy-only.
+- `tasks` — legacy task-augmented tool execution with cancellation and polling.
 - `discovery` — OAuth protected-resource and authorization-server metadata.
-- `client` — Streamable HTTP client handshake, tool discovery, invocation, and
-  optional child-process stdio launch.
+- `client` — modern discovery with legacy fallback, tool discovery, invocation,
+  and optional child-process stdio launch.
 
 All MCP servers run through `server.Run(transports...)`. The library
 automatically handles shutdown on `os.Interrupt` or `SIGTERM`. The standalone
 `discovery` example serves only OAuth/OIDC metadata with `net/http`.
 
-The HTTP transport also carries server notifications and correlated
-server-initiated requests (sampling, roots, and elicitation) over the session
-stream. See [DOC.md](../DOC.md) for Tasks, OAuth/OIDC discovery metadata, and
-tool annotations.
+Modern HTTP carries request-scoped notifications on each POST response and
+long-lived change events over `subscriptions/listen`; it does not send
+standalone server-initiated requests. The 2025-11-25 compatibility path retains
+its session stream and server-initiated requests. See [DOC.md](../DOC.md) for
+MRTR, legacy Tasks, OAuth/OIDC discovery metadata, and tool annotations.
 
 For example, enable HTTP instead of stdio for the environment configuration
 example:

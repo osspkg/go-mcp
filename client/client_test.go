@@ -20,12 +20,15 @@ import (
 
 	"go.osspkg.com/mcp"
 	mcphttp "go.osspkg.com/mcp/http"
+	mcpstdio "go.osspkg.com/mcp/stdio"
 )
 
 const (
-	testProtocolVersion = "2025-11-25"
-	jsonRPCField        = "jsonrpc"
-	resultField         = "result"
+	testProtocolVersion  = "2025-11-25"
+	jsonRPCField         = "jsonrpc"
+	resultField          = "result"
+	testMethodInitialize = "initialize"
+	testMethodToolsCall  = "tools/call"
 )
 
 type directTransport struct {
@@ -100,6 +103,34 @@ func TestUnitClientCallAndInitialize(t *testing.T) {
 	if !exists || !ok {
 		t.Fatalf("unexpected result: %#v", result)
 	}
+}
+
+func TestUnitModernClientTreatsMissingResultTypeAsComplete(t *testing.T) {
+	transport := &directTransport{ready: make(chan struct{})}
+	client, err := New(transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	client.modern = true
+	client.mu.Unlock()
+	raw, err := client.CallRaw(ctx, "custom", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result["resultType"] != modernResultComplete {
+		t.Fatalf("resultType=%v, want %q", result["resultType"], modernResultComplete)
+	}
+	_ = client.Close()
 }
 
 func TestUnitClientServerRequestHandler(t *testing.T) {
@@ -215,12 +246,341 @@ func TestUnitHTTPTransportWithLibraryServer(t *testing.T) {
 	if result.ProtocolVersion != testProtocolVersion {
 		t.Fatalf("unexpected protocol version %q", result.ProtocolVersion)
 	}
-	if err := client.Ping(ctx); err != nil {
+	if _, err := client.ListTools(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestUnitModernHTTPClientDiscovery(t *testing.T) {
+	server, err := mcp.New(mcp.ServerInfo{Name: "modern-server", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := mcphttp.NewHandler(server, mcphttp.Config{Path: "/mcp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+	transport, err := NewHTTPTransport(httpServer.URL+"/mcp", HTTPConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListTools(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnitHTTPClientFallsBackAfterLegacyDiscoveryMethodNotFound(t *testing.T) {
+	var methods []string
+	httpServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var message struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&message); err != nil {
+			t.Errorf("decode request: %v", err)
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		methods = append(methods, message.Method)
+		writer.Header().Set("Content-Type", "application/json")
+		switch message.Method {
+		case "server/discover":
+			writer.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(writer).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      message.ID,
+				"error":   map[string]any{"code": -32601, "message": "method not found"},
+			})
+		case testMethodInitialize:
+			_ = json.NewEncoder(writer).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      message.ID,
+				"result": map[string]any{
+					"protocolVersion": testProtocolVersion,
+					"capabilities":    map[string]any{},
+					"serverInfo":      map[string]any{"name": "legacy", "version": "1"},
+				},
+			})
+		case "notifications/initialized":
+			writer.WriteHeader(http.StatusAccepted)
+		default:
+			t.Errorf("unexpected request method %q", message.Method)
+			writer.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer httpServer.Close()
+	transport, err := NewHTTPTransport(httpServer.URL, HTTPConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(methods, ","); got != "server/discover,initialize,notifications/initialized" {
+		t.Fatalf("unexpected compatibility flow: %s", got)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnitModernStdioClientDiscovery(t *testing.T) {
+	server, err := mcp.New(mcp.ServerInfo{Name: "modern-server", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientToServerReader, clientToServerWriter := io.Pipe()
+	serverToClientReader, serverToClientWriter := io.Pipe()
+	serverCtx, stopServer := context.WithCancel(context.Background())
+	defer stopServer()
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- mcpstdio.Serve(serverCtx, server, clientToServerReader, serverToClientWriter) }()
+	transport, err := NewStdioTransport(serverToClientReader, clientToServerWriter, StdioConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListTools(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	_ = clientToServerWriter.Close()
+	_ = serverToClientReader.Close()
+	select {
+	case <-serverErr:
+	case <-ctx.Done():
+		t.Fatal("stdio server did not stop after input closed")
+	}
+}
+
+func TestUnitModernClientMultiRoundTrip(t *testing.T) {
+	var firstID json.RawMessage
+	var firstIDMu sync.Mutex
+	server, err := mcp.New(mcp.ServerInfo{Name: "modern-server", Version: "1"}, mcp.WithMiddleware(func(next mcp.Handler) mcp.Handler {
+		return func(ctx context.Context, request mcp.Request) (any, error) {
+			if request.Method != testMethodToolsCall {
+				return next(ctx, request)
+			}
+			if len(request.InputResponses) == 0 {
+				firstIDMu.Lock()
+				firstID = append(json.RawMessage(nil), request.ID...)
+				firstIDMu.Unlock()
+				return nil, mcp.InputRequiredError{
+					InputRequests: map[string]mcp.InputRequest{
+						"approval": {
+							Method: "elicitation/create",
+							Params: map[string]any{
+								"mode": "form", "message": "Approve?",
+								"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+							},
+						},
+					},
+					RequestState: "opaque-state",
+				}
+			}
+			firstIDMu.Lock()
+			isSameID := string(request.ID) == string(firstID)
+			firstIDMu.Unlock()
+			if isSameID || request.RequestState != "opaque-state" {
+				return nil, errors.New("retry did not use a new request ID or lost requestState")
+			}
+			return map[string]any{"content": []any{map[string]any{"type": "text", "text": "approved"}}}, nil
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := mcphttp.NewHandler(server, mcphttp.Config{Path: "/mcp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+	transport, err := NewHTTPTransport(httpServer.URL+"/mcp", HTTPConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewWithConfig(transport, ClientConfig{Capabilities: map[string]any{"elicitation": map[string]any{"form": map[string]any{}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first, err := client.CallToolWithInputs(ctx, "approve", nil, ToolCallOptions{})
+	if err != nil || first.InputRequired == nil || first.InputRequired.RequestState != "opaque-state" {
+		t.Fatalf("initial result=%#v err=%v", first, err)
+	}
+	second, err := client.CallToolWithInputs(ctx, "approve", nil, ToolCallOptions{
+		InputResponses: map[string]any{"approval": map[string]any{"action": "accept", "content": map[string]any{}}},
+		RequestState:   first.InputRequired.RequestState,
+	})
+	if err != nil || second.Result == nil || len(second.Result.Content) != 1 || second.Result.Content[0].Text != "approved" {
+		t.Fatalf("retry result=%#v err=%v", second, err)
+	}
+	_ = client.Close()
+}
+
+func TestUnitModernHTTPToolParameterHeaders(t *testing.T) {
+	transport, err := NewHTTPTransport("http://example.test/mcp", HTTPConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := transport.cacheToolDefinitions([]Tool{{Name: "call", InputSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"region": map[string]any{"type": "string", "x-mcp-header": "Region"},
+			"options": map[string]any{"type": "object", "properties": map[string]any{
+				"dryRun": map[string]any{"type": "boolean", "x-mcp-header": "Dry-Run"},
+			}},
+		},
+	}}})
+	if len(tools) != 1 {
+		t.Fatalf("valid tool was filtered: %#v", tools)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call","arguments":{"region":"west","options":{"dryRun":true}}}}`)
+	if err := transport.addToolParameterHeaders(request, payload, "call"); err != nil {
+		t.Fatal(err)
+	}
+	if got := request.Header.Get("Mcp-Param-Region"); got != "west" {
+		t.Fatalf("region header=%q", got)
+	}
+	if got := request.Header.Get("Mcp-Param-Dry-Run"); got != "true" {
+		t.Fatalf("dry-run header=%q", got)
+	}
+}
+
+func TestUnitModernHTTPFiltersInvalidToolParameterHeaders(t *testing.T) {
+	transport, err := NewHTTPTransport("http://example.test/mcp", HTTPConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := transport.cacheToolDefinitions([]Tool{
+		{Name: "valid", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"region": map[string]any{"type": "string", "x-mcp-header": "Region"}}}},
+		{Name: "invalid", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"region": map[string]any{"type": "number", "x-mcp-header": "Region"}}}},
+	})
+	if len(tools) != 1 || tools[0].Name != "valid" {
+		t.Fatalf("unexpected filtered tools: %#v", tools)
+	}
+}
+
+func TestUnitModernHTTPSubscriptions(t *testing.T) {
+	server, err := mcp.New(mcp.ServerInfo{Name: "modern-server", Version: "1"}, mcp.WithCapabilities(map[string]any{"tools": map[string]any{"listChanged": true}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := mcphttp.NewHandler(server, mcphttp.Config{Path: "/mcp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+	transport, err := NewHTTPTransport(httpServer.URL+"/mcp", HTTPConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acknowledged := make(chan struct{}, 1)
+	if err := client.OnNotification("notifications/subscriptions/acknowledged", func(_ context.Context, _ json.RawMessage) error {
+		acknowledged <- struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	streamCtx, stopStream := context.WithCancel(ctx)
+	listenErr := make(chan error, 1)
+	go func() {
+		listenErr <- client.Listen(streamCtx, SubscriptionFilter{ToolsListChanged: true})
+	}()
+	select {
+	case <-acknowledged:
+	case err := <-listenErr:
+		t.Fatalf("listen ended before acknowledgment: %v", err)
+	case <-ctx.Done():
+		t.Fatal("subscription was not acknowledged")
+	}
+	changed := make(chan struct{}, 1)
+	if err := client.OnNotification("notifications/tools/list_changed", func(_ context.Context, _ json.RawMessage) error {
+		changed <- struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.NotifyToolsListChanged(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changed:
+	case <-ctx.Done():
+		t.Fatal("subscription notification was not delivered")
+	}
+	stopStream()
+	select {
+	case <-listenErr:
+	case <-ctx.Done():
+		t.Fatal("subscription did not stop after cancellation")
+	}
+	_ = client.Close()
 }
 
 func TestUnitRPCError(t *testing.T) {

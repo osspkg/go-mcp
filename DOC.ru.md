@@ -1,12 +1,14 @@
 # go-mcp: API и руководство разработчика
 
-Статус документа: актуально для ревизии MCP 2025-11-25.
+Статус документа: актуально для MCP 2026-07-28 с поддержкой legacy-эры
+протокола 2025-11-25.
 
 Модуль: go.osspkg.com/mcp
 
-Библиотека реализует сервер Model Context Protocol с единым ядром и
-тремя транспортами: newline-delimited JSON через stdio, Streamable HTTP и
-legacy SSE. Вы регистрируете инструменты, resources и prompts, подключаете
+Библиотека реализует Model Context Protocol с единым ядром сервера и тремя
+транспортами: newline-delimited JSON через stdio, Streamable HTTP и legacy
+SSE. Поддерживаются stateless-запросы 2026-07-28 и прежняя initialize-based
+эра 2025-11-25. Вы регистрируете инструменты, resources и prompts, подключаете
 middleware и запускаете включённые транспорты через Run.
 
 ## Содержание
@@ -39,7 +41,7 @@ CLI, локальный агент или HTTP-сервис. Сериализа�
 
 Поддерживаются:
 
-- MCP 2025-11-25;
+- MCP 2026-07-28 и совместимость с legacy-протоколом 2025-11-25;
 - JSON-RPC 2.0;
 - tools, resources, resource templates и prompts;
 - stdio, Streamable HTTP и legacy SSE;
@@ -157,13 +159,13 @@ func WithMiddleware(middleware ...Middleware) Option
 func WithCapabilities(capabilities map[string]any) Option
 ~~~
 
-Name и Version обязательны. Instructions передаются клиенту в ответе
-initialize. WithMiddleware сохраняет порядок аргументов: первый middleware в
-списке получает запрос первым.
+Name и Version обязательны. Instructions передаются в современном ответе
+discovery и в legacy initialize. WithMiddleware сохраняет порядок аргументов:
+первый middleware в списке получает запрос первым.
 
-`WithCapabilities` добавляет поля в объект `capabilities` ответа
-`initialize`. Он нужен для application-defined/experimental возможностей или
-для явной настройки стандартной capability:
+`WithCapabilities` добавляет поля в объект `capabilities` modern discovery и
+legacy-ответа `initialize`. Он нужен для возможностей приложения и
+experimental-возможностей или для явной настройки стандартной capability:
 
 ~~~go
 server, err := mcp.New(info, mcp.WithCapabilities(map[string]any{
@@ -175,10 +177,10 @@ server, err := mcp.New(info, mcp.WithCapabilities(map[string]any{
 ~~~
 
 Карта копируется при создании сервера, поэтому её последующее изменение
-вызывающим кодом безопасно. Во время `initialize` встроенные capabilities
-каталога, logging и Tasks добавляются только если соответствующий верхний
-уровень не задан. Переданные верхнеуровневые значения имеют приоритет и не
-объединяются глубоко.
+вызывающим кодом безопасно. Modern discovery сообщает современные capabilities
+каталога. Legacy initialize добавляет capabilities каталога, logging и Tasks,
+только если соответствующий верхний уровень не задан. Переданные значения
+имеют приоритет и не объединяются глубоко.
 
 New возвращает ошибку для пустых обязательных полей, nil option или nil
 middleware. Сервер не готовит транспорт сам: транспорт передаётся в Run.
@@ -282,7 +284,8 @@ return server.Run(transport)
 startup-коде: поздняя регистрация возвращает `mcp.ErrStarted`. Типичный обмен
 между LLM и MCP-сервером выглядит так:
 
-1. MCP-клиент отправляет `initialize` и получает capabilities сервера.
+1. Современный MCP-клиент отправляет `server/discover`, а legacy-клиент —
+   `initialize`. Оба получают capabilities сервера для своей эры протокола.
 2. Клиент запрашивает `tools/list`, `resources/list`,
    `resources/templates/list` и `prompts/list`, если соответствующие
    возможности объявлены.
@@ -473,14 +476,16 @@ result с `isError: true`; детали реализации модели не �
 операцию безопасно. Авторизация должна находиться в middleware или коде
 приложения: описание tool не является механизмом безопасности.
 
-`RegisterToolWithOptions` добавляет метаданные MCP 2025-11-25: icons,
+`RegisterToolWithOptions` добавляет метаданные инструмента для обеих поддерживаемых эпох: icons,
 annotations и outputSchema. Если outputSchema не задан явно, он выводится из
 типизированного результата.
 
-Клиентские sampling, roots, elicitation, progress и logging доступны внутри
-typed handler через `RequestFromContext(ctx)`. Методы `tasks/get`,
-`tasks/result` и `tasks/cancel` поддерживают experimental durable tasks:
-добавьте `"task":{"ttl":60000}` к `tools/call`, а затем опрашивайте handle.
+Прямые клиентские запросы sampling, roots и elicitation доступны только
+legacy-handler через `RequestFromContext(ctx)`. Современный handler запрашивает
+ввод через `InputRequiredError`; progress и logging отправляются как
+request-scoped notifications. Legacy-методы `tasks/get`, `tasks/result` и
+`tasks/cancel` поддерживают experimental durable tasks: добавьте
+`"task":{"ttl":60000}` к legacy `tools/call`, а затем опрашивайте handle.
 Задачи, созданные через MCP, изолированы сессией создателя: другая сессия не
 может получить их список, статус, результат или отменить их по ID.
 
@@ -516,9 +521,13 @@ JSON Schema строится из полей и тегов:
 | `json:"name"` | обязательное свойство name |
 | `json:"-"` | поле исключается |
 | `mcp:"description=..."` | описание свойства |
+| `mcp:"header=Region"` | передавать строковое, целочисленное или логическое значение в `Mcp-Param-Region` для modern HTTP |
 
 Поддерживаются scalar-типы, указатели, вложенные структуры, slices и arrays.
 Неподдерживаемый тип или некорректный тег отклоняется до запуска сервера.
+Поля с `header` должны быть достижимы через свойства объектов и не могут
+находиться внутри массивов или schema-композиций. HTTP-сервер проверяет, что
+зеркальное значение совпадает с аргументами инструмента.
 
 Успешный результат tools/call содержит сериализованный output в
 structuredContent и JSON text content. Ошибка декодирования входа или
@@ -626,27 +635,72 @@ server, err := mcp.New(info, mcp.WithMiddleware(requireToken))
 
 ## 8. JSON-RPC и методы MCP
 
-Поддерживаемые методы:
+### Эры протокола
+
+Сервер принимает две эры протокола. Современные запросы `2026-07-28` несут в
+`params._meta` значения `io.modelcontextprotocol/protocolVersion` и
+`io.modelcontextprotocol/clientCapabilities`; клиент также отправляет
+`clientInfo`. Метод `server/discover` сообщает версии, capabilities и
+идентичность сервера. Успешные современные ответы содержат `resultType`, а
+кэшируемые ответы также содержат `ttlMs` и `cacheScope`. Для подписок на
+изменения используется `subscriptions/listen`, а дополнительный ввод клиента
+запрашивается через multi-round-trip results. В современном ядре нет
+`initialize`, отдельных server-initiated requests, `ping`, `logging/setLevel`
+и старых методов подписки на resources.
+Клиент трактует отсутствующий `resultType` как `complete` для совместимости с
+предыдущими современными серверами.
+
+Клиенты `2025-11-25` используют `initialize` и прежнюю Streamable HTTP модель
+сессий. `client.Connect` сначала проверяет discovery и переключается на legacy
+handshake для старого сервера; `client.Initialize` остаётся для приложений,
+которым нужна именно эта эра. Legacy Tasks сохранены для совместимости.
+Опциональное расширение `io.modelcontextprotocol/tasks` не реализовано и не
+рекламируется современным сервером.
+
+Методы сервера:
 
 | Метод | Назначение |
 | --- | --- |
-| initialize | handshake, protocol version, capabilities и server info |
-| ping | проверка доступности |
-| tools/list | список зарегистрированных tools и input schema |
-| tools/call | запуск typed tool |
-| resources/list | статические resources |
-| resources/templates/list | URI templates |
-| resources/read | чтение статического или динамического resource |
-| resources/subscribe, resources/unsubscribe | подписки на обновления resource |
-| prompts/list | список prompts и аргументов |
-| prompts/get | получение сообщений prompt |
-| logging/setLevel | выбор минимального уровня логирования |
-| tasks/get, tasks/result, tasks/cancel, tasks/list | состояние и результаты durable task |
+| `server/discover` | Современные версии, capabilities и идентичность сервера |
+| `tools/list`, `tools/call` | Список и вызов зарегистрированных инструментов (обе эры) |
+| `resources/list`, `resources/templates/list`, `resources/read` | Список и чтение resources (обе эры) |
+| `prompts/list`, `prompts/get` | Список и получение prompts (обе эры) |
+| `subscriptions/listen` | Современный поток уведомлений об изменениях с фильтром |
+| `initialize`, `ping`, `logging/setLevel` | Legacy handshake и методы |
+| `resources/subscribe`, `resources/unsubscribe` | Legacy-подписки на resources |
+| `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list` | Legacy durable Tasks |
 
-Ответ initialize объявляет protocol version 2025-11-25 и capabilities
-tools/resources/prompts/logging/tasks. Неизвестный метод получает -32601, неверные параметры
-— -32602, некорректный JSON — -32700. JSON-RPC notification без id не требует
-ответа.
+Неизвестный современный метод получает -32601, неверные параметры — -32602,
+некорректный JSON — -32700. JSON-RPC notification не получает ответа; в
+современном Streamable HTTP принятый notification подтверждается статусом
+`202 Accepted` без тела.
+
+Обработчик может запросить ещё один обмен с клиентом, вернув
+`mcp.InputRequiredError` из `tools/call`, `resources/read` или `prompts/get`:
+
+~~~go
+return nil, mcp.InputRequiredError{
+    InputRequests: map[string]mcp.InputRequest{
+        "approval": {
+            Method: "elicitation/create",
+            Params: map[string]any{
+                "mode": "form",
+                "message": "Continue?",
+                "requestedSchema": map[string]any{
+                    "type": "object",
+                    "properties": map[string]any{"confirm": map[string]any{"type": "boolean"}},
+                },
+            },
+        },
+    },
+    RequestState: "opaque-server-state",
+}
+~~~
+
+Клиент получает `resultType: "input_required"` и повторяет исходную операцию с
+новым JSON-RPC ID, `inputResponses` и неизменённым `requestState`. Состояние
+непрозрачно для клиента; защищайте его, если от него зависят авторизация или
+состояние приложения.
 
 ## 9. Транспорты
 
@@ -687,17 +741,22 @@ if err := server.Run(transport); err != nil {
 }
 ~~~
 
-POST на /mcp принимает application/json. На initialize создаётся
-Mcp-Session-Id; последующие запросы должны передавать тот же заголовок.
-Поддерживаются ограничения тела, TTL и максимальное число сессий, read/write/
-idle timeout и graceful shutdown. CORS не добавляется автоматически.
+Современный Streamable HTTP stateless: каждый запрос использует `POST /mcp`,
+содержит `MCP-Protocol-Version`, `Mcp-Method` и, когда применимо, `Mcp-Name`,
+а в `_meta` указывает ту же версию протокола. Сервер сверяет заголовки с телом
+запроса. Ответом служит один JSON-объект или SSE-поток конкретного запроса;
+закрытие потока отменяет запрос. Принятый notification возвращает
+`202 Accepted` без тела. Для долгих уведомлений об изменениях клиенты открывают
+`subscriptions/listen`; современный режим не использует GET endpoint, session
+ID или возобновление через `Last-Event-ID`.
 
-GET /mcp с Mcp-Session-Id открывает text/event-stream. Уведомления сервера и
-server-initiated requests получают ограниченные session-scoped event IDs.
-Клиент может переподключиться с Last-Event-ID и получить сохранённые события.
-POST принимает коррелированные JSON-RPC responses для server-initiated requests.
-Задайте явный allowlist в AllowedOrigins: непустой Origin вне списка получает
-403.
+Для совместимости с 2025-11-25 `initialize` может создать `Mcp-Session-Id`, а
+последующие запросы могут использовать сессионный GET-поток с ограниченной
+историей и возобновлением через `Last-Event-ID`. Этот legacy-путь поддерживает
+server-initiated requests. Транспорт также ограничивает размер тела, TTL и
+ёмкость legacy-сессий, использует настроенные таймауты и выполняет graceful
+shutdown. CORS не включается автоматически. Укажите точные разрешённые origins
+в `AllowedOrigins`; непустой Origin вне списка получает 403.
 
 Для встраивания в существующий mux используйте:
 
@@ -840,9 +899,11 @@ Server возвращает обычный net/http.Server; вы сами выз
 
 ### 9.5 MCP-клиент
 
-`go.osspkg.com/mcp/client` — клиент для всех транспортов этой
-библиотеки. Создайте transport, затем `client.Client`, запустите его с
-контекстом жизненного цикла и завершите MCP handshake до вызова каталогов:
+`go.osspkg.com/mcp/client` подключается к современным и legacy-серверам через
+транспорты библиотеки. Создайте transport и `client.Client`, запустите его с
+контекстом жизненного цикла и вызовите `Connect` перед обращением к каталогу.
+`Connect` использует `server/discover`, а для старого сервера переключается на
+legacy handshake:
 
 ~~~go
 transport, err := client.NewHTTPTransport("http://127.0.0.1:8080/mcp", client.HTTPConfig{})
@@ -851,7 +912,7 @@ mcpClient, err := client.New(transport)
 if err != nil { log.Fatal(err) }
 defer mcpClient.Close()
 if err := mcpClient.Start(ctx); err != nil { log.Fatal(err) }
-_, err = mcpClient.Initialize(ctx, client.InitializeParams{})
+err = mcpClient.Connect(ctx)
 if err != nil { log.Fatal(err) }
 tools, err := mcpClient.ListTools(ctx)
 if err != nil { log.Fatal(err) }
@@ -862,8 +923,13 @@ if err != nil { log.Fatal(err) }
 открытых потоков — `NewStdioTransport(input, output, StdioConfig{})`, а для
 legacy-транспорта —
 `NewSSETransport("http://host/sse", SSEConfig{})`. Typed helpers включают
-`ListResources`, `ReadResource`, `ListPrompts`, `GetPrompt`, `CallTool` и
-операции Tasks. Для новых или прикладных методов остаётся `CallRaw`.
+`ListResources`, `ReadResource`, `ListPrompts`, `GetPrompt` и `CallTool`
+предоставляют типизированный доступ к каталогу. `CallToolWithInputs`,
+`ReadResourceWithInputs` и `GetPromptWithInputs` повторяют modern
+multi-round-trip запрос с новым JSON-RPC ID. `Listen` открывает современный
+поток `subscriptions/listen`. Helpers Tasks сохранены для legacy-совместимости.
+Используйте `Initialize`, только если приложению нужна прежняя эра протокола.
+Для новых или прикладных методов остаётся `CallRaw`.
 `StdioConfig.MaxMessageBytes` по умолчанию равен 1 МиБ; значения больше
 наибольшего безопасного размера Scanner для текущей платформы отклоняются.
 Ошибки создания и запуска команды `Client.Start` возвращает синхронно.
@@ -871,8 +937,9 @@ legacy-транспорта —
 диагностику в `CommandConfig.Stderr` и завершается при отмене контекста клиента
 или вызове `Close`.
 
-Server-to-client методы подключаются явно, чтобы приложение само определяло
-разрешённые возможности:
+Legacy server-initiated методы подключаются явно, чтобы приложение само
+определяло разрешённые возможности. Современные серверы запрашивают ввод
+через MRTR вместо таких requests:
 
 ~~~go
 _ = mcpClient.OnRequest("roots/list", func(context.Context, json.RawMessage) (any, error) {
@@ -884,7 +951,7 @@ _ = mcpClient.OnNotification("notifications/progress", progressHandler)
 
 Клиент сопоставляет параллельные запросы по JSON-RPC ID, ограничивает ответы
 HTTP/SSE, сериализует записи stdio, по умолчанию ограничивает обработчики
-server-to-client сообщений восемью и отменяет ожидающие вызовы при остановке
+входящих сообщений восемью и отменяет ожидающие вызовы при остановке
 транспорта. Для другого положительного предела используйте
 `ClientConfig.MaxConcurrentHandlers`; лишние server requests получают внутреннюю
 ошибку, а лишние notifications отбрасываются. Streamable HTTP принимает как JSON,
@@ -1128,13 +1195,16 @@ make lint проверяет форматирование, vet и статиче
 - [AGENTS.md](AGENTS.md) — правила разработки и обязательные проверки.
 - [skills/go-mcp/SKILL.md](skills/go-mcp/SKILL.md) — инструкция для AI-assisted
   разработки и ссылки на API/lifecycle/configuration references.
-- [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-  — нормативное описание транспортов.
+- [Спецификация MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/index)
+  — текущее поведение протокола.
+- [Транспортная спецификация MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+  — совместимость со старой транспортной моделью.
 
 ### Changelog документации
 
 | Дата | Изменение |
 | --- | --- |
+| 2026-11-28 | Руководство обновлено для stateless-запросов MCP 2026-07-28, legacy-совместимости с 2025-11-25 и fallback для отсутствующего `resultType`. |
 | 2026-09-19 | Добавлен ленивый запуск stdio-сервера как дочернего процесса с остановкой по context и отдельным stderr. |
 | 2026-09-19 | Добавлены stdlib-only MCP-клиент и runnable client example для stdio, Streamable HTTP и legacy SSE. |
 | 2026-09-19 | Ручные JSON-методы моделей заменены сгенерированными сериализаторами easyjson. |

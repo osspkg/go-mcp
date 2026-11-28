@@ -9,7 +9,7 @@ mcpClient, err := client.New(transport)
 if err != nil { return err }
 defer mcpClient.Close()
 if err := mcpClient.Start(ctx); err != nil { return err }
-if _, err := mcpClient.Initialize(ctx, client.InitializeParams{}); err != nil { return err }
+if err := mcpClient.Connect(ctx); err != nil { return err }
 tools, err := mcpClient.ListTools(ctx)
 if err != nil { return err }
 if len(tools.Tools) != 0 {
@@ -22,5 +22,8 @@ Use `NewCommandTransport` to launch a child process, `NewStdioTransport` for
 already-open streams, or `NewSSETransport` for a legacy `/sse` endpoint.
 `StdioConfig.MaxMessageBytes` defaults to 1 MiB and rejects values above the
 largest safe Scanner size for the current platform.
-`OnRequest` handles server-initiated requests and
-`OnNotification` handles progress, logging, and list-changed notifications.
+`Connect` discovers modern servers and falls back to the legacy initialize
+handshake when needed. `OnRequest` handles legacy server-initiated requests;
+modern client input uses MRTR and long-lived change events use
+`subscriptions/listen`. `OnNotification` handles request-scoped notifications
+and legacy list-changed notifications.

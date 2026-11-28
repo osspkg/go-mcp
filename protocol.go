@@ -7,18 +7,26 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	mimeTypeField = "mimeType"
-	uriField      = "uri"
+	mimeTypeField               = "mimeType"
+	uriField                    = "uri"
+	jsonRPCErrorParse           = -32700
+	jsonRPCErrorInvalidRequest  = -32600
+	jsonRPCErrorInvalidParams   = -32602
+	legacyErrorResourceNotFound = -32002
 )
 
 type rpcRequest struct {
@@ -52,18 +60,86 @@ type protocolError struct {
 
 func (err protocolError) Error() string { return err.message }
 
+var (
+	errClientCancelled = errors.New("mcp: request cancelled by client")
+	errNoResponse      = errors.New("mcp: request was cancelled and has no response")
+)
+
 // ServeJSON processes one JSON-RPC request. A nil response represents a JSON-RPC notification.
-func (server *Server) ServeJSON(ctx context.Context, payload []byte, meta RequestMeta) ([]byte, error) {
+func (server *Server) ServeJSON(ctx context.Context, payload []byte, meta RequestMeta) ([]byte, error) { //nolint:gocyclo,nestif,revive // JSON-RPC validation and response mapping must remain ordered
 	if ctx == nil {
 		ctx = context.Background() //nolint:contextcheck // a nil transport context has no parent
 	}
 	server.seal()
 	var request rpcRequest
 	if err := json.Unmarshal(payload, &request); err != nil {
-		return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}}) //nolint:goconst // JSON-RPC wire literal
+		var syntaxErr *json.SyntaxError
+		code, message := jsonRPCErrorInvalidRequest, "invalid request"
+		if errors.As(err, &syntaxErr) {
+			code, message = jsonRPCErrorParse, "parse error"
+		}
+		return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: code, Message: message}}) //nolint:goconst // JSON-RPC wire literal
 	}
-	if request.JSONRPC != "2.0" || request.Method == "" || !validRequestID(request.ID) || !validParams(request.Params) {
+	if request.JSONRPC != "2.0" || request.Method == "" || !validParams(request.Params) {
 		return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32600, Message: "invalid request"}})
+	}
+	protocolMeta, modern, metaErr := requestProtocolMeta(request.Params)
+	if request.Method == "server/discover" && !modern && metaErr == nil {
+		metaErr = protocolError{code: -32602, message: "modern request metadata is required"}
+	}
+	if metaErr != nil {
+		if len(request.ID) == 0 {
+			// JSON-RPC notifications never receive a response, even when their
+			// method parameters or MCP metadata are invalid.
+			return nil, nil
+		}
+		var protocolErr protocolError
+		if errors.As(metaErr, &protocolErr) {
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: protocolErr.code, Message: protocolErr.message}})
+		}
+		var dataErr protocolErrorData
+		if errors.As(metaErr, &dataErr) {
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: dataErr.code, Message: dataErr.message, Data: dataErr.data}})
+		}
+		return nil, metaErr
+	}
+	if !validRequestID(request.ID) || modern && len(request.ID) > 0 && !validModernRequestID(request.ID) {
+		return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32600, Message: "invalid request"}})
+	}
+	//nolint:nestif // per-request metadata assignment is grouped by protocol era
+	if modern {
+		meta.ProtocolVersion = protocolMeta.ProtocolVersion
+		meta.ClientInfo = protocolMeta.ClientInfo
+		meta.ClientCapabilities = protocolMeta.ClientCapabilities
+		meta.LogLevel = protocolMeta.LogLevel
+		meta.Modern = true
+		meta.Call = nil
+	}
+	var inputResponses map[string]json.RawMessage
+	var requestState string
+	//nolint:nestif // modern retries validate optional response and state objects
+	if modern {
+		var retry struct {
+			InputResponses json.RawMessage `json:"inputResponses"`
+			RequestState   json.RawMessage `json:"requestState"`
+		}
+		if err := json.Unmarshal(request.Params, &retry); err != nil {
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32602, Message: "invalid retry parameters"}})
+		}
+		if len(retry.InputResponses) > 0 {
+			if string(retry.InputResponses) == "null" || json.Unmarshal(retry.InputResponses, &inputResponses) != nil || inputResponses == nil {
+				return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32602, Message: "inputResponses must be an object"}})
+			}
+			for _, response := range inputResponses {
+				var object map[string]json.RawMessage
+				if json.Unmarshal(response, &object) != nil || object == nil {
+					return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32602, Message: "inputResponses values must be objects"}})
+				}
+			}
+		}
+		if len(retry.RequestState) > 0 && (string(retry.RequestState) == "null" || json.Unmarshal(retry.RequestState, &requestState) != nil) {
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32602, Message: "requestState must be a string"}})
+		}
 	}
 	handler := Handler(server.dispatch)
 	server.mu.RLock()
@@ -71,35 +147,94 @@ func (server *Server) ServeJSON(ctx context.Context, payload []byte, meta Reques
 		handler = server.middleware[index](handler)
 	}
 	server.mu.RUnlock()
-	observed := Request{Method: request.Method, Params: request.Params, Meta: meta}
-	server.registerPeer(meta.SessionID, meta)
+	observed := Request{ID: request.ID, Method: request.Method, Params: request.Params, InputResponses: inputResponses, RequestState: requestState, Meta: meta}
+	if !modern {
+		server.registerPeer(meta.SessionID, meta)
+	}
 	started := time.Now()
 	defer func() { server.observe(ctx, observed, time.Since(started)) }()
-	requestCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	requestCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(context.Canceled)
 	requestCtx = context.WithValue(requestCtx, requestContextKey{}, observed)
 	if len(request.ID) > 0 {
 		key, active := server.trackRequest(meta.SessionID, request.ID, cancel)
 		defer server.untrackRequest(key, active)
 	}
 	result, err := invokeHandler(requestCtx, handler, observed)
+	if errors.Is(err, errNoResponse) {
+		return nil, nil
+	}
+	if errors.Is(context.Cause(requestCtx), errClientCancelled) {
+		return nil, nil
+	}
 	if len(request.ID) == 0 {
 		return nil, nil
 	}
+	//nolint:nestif // protocol error, MRTR result, and tool result each have a distinct response shape
 	if err != nil {
+		var inputErr InputRequiredError
+		hasInputErr := errors.As(err, &inputErr)
+		if modern && !hasInputErr {
+			var elicitationErr URLElicitationRequiredError
+			if errors.As(err, &elicitationErr) {
+				inputErr, hasInputErr = urlElicitationInputError(elicitationErr)
+			}
+		}
+		if hasInputErr && modern {
+			result, validationErr := inputRequiredResult(request.Method, inputErr, meta.ClientCapabilities)
+			if validationErr != nil {
+				var protocolErr protocolError
+				if errors.As(validationErr, &protocolErr) {
+					return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: protocolErr.code, Message: protocolErr.message}})
+				}
+				var dataErr protocolErrorData
+				if errors.As(validationErr, &dataErr) {
+					return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: dataErr.code, Message: dataErr.message, Data: dataErr.data}})
+				}
+				return nil, validationErr
+			}
+			wrappedResult, wrapErr := modernResultWithInput(request.Method, result, server.modernServerInfo(), true)
+			if wrapErr != nil {
+				return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32603, Message: "internal error"}})
+			}
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Result: wrappedResult})
+		}
 		var protocolErr protocolError
 		if errors.As(err, &protocolErr) {
 			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: protocolErr.code, Message: protocolErr.message}})
 		}
+		var dataErr protocolErrorData
+		if errors.As(err, &dataErr) {
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: dataErr.code, Message: dataErr.message, Data: dataErr.data}})
+		}
 		var toolErr toolResultError
 		if errors.As(err, &toolErr) {
-			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Result: toolErr.result})
+			result := toolErr.result
+			if modern {
+				result, err = modernResult(request.Method, result, server.modernServerInfo())
+				if err != nil {
+					return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32603, Message: "internal error"}})
+				}
+			}
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Result: result})
 		}
 		var elicitationErr URLElicitationRequiredError
 		if errors.As(err, &elicitationErr) {
+			if modern {
+				return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32603, Message: "URL elicitation is not available in modern MCP; use multi-round-trip requests"}})
+			}
 			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32042, Message: "URL elicitation required", Data: map[string]any{"elicitations": elicitationErr.Elicitations}}})
 		}
+		if modern {
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: modernErrorFor(err)})
+		}
 		return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: errorFor(err)})
+	}
+	if modern {
+		result, err = modernResult(request.Method, result, server.modernServerInfo())
+		if err != nil {
+			return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: responseID(request.ID), Error: &rpcError{Code: -32603, Message: "internal error"}})
+		}
 	}
 	return encodeResponse(rpcResponse{JSONRPC: "2.0", ID: request.ID, Result: result})
 }
@@ -130,9 +265,9 @@ type activeRequestKey struct {
 	id        string
 }
 
-type activeRequest struct{ cancel context.CancelFunc }
+type activeRequest struct{ cancel context.CancelCauseFunc }
 
-func (server *Server) trackRequest(sessionID string, id json.RawMessage, cancel context.CancelFunc) (activeRequestKey, *activeRequest) {
+func (server *Server) trackRequest(sessionID string, id json.RawMessage, cancel context.CancelCauseFunc) (activeRequestKey, *activeRequest) {
 	key := activeRequestKey{sessionID: sessionID, id: string(id)}
 	active := &activeRequest{cancel: cancel}
 	server.mu.Lock()
@@ -150,19 +285,7 @@ func (server *Server) untrackRequest(key activeRequestKey, active *activeRequest
 }
 
 func validRequestID(id json.RawMessage) bool {
-	if len(id) == 0 {
-		return true
-	}
-	var value any
-	if json.Unmarshal(id, &value) != nil {
-		return false
-	}
-	switch value.(type) {
-	case nil, string, float64:
-		return true
-	default:
-		return false
-	}
+	return len(id) == 0 || validModernRequestID(id)
 }
 
 func validParams(params json.RawMessage) bool {
@@ -199,10 +322,34 @@ func errorFor(err error) *rpcError {
 	}
 }
 
+func modernErrorFor(err error) *rpcError {
+	switch {
+	case errors.Is(err, ErrUnauthorized):
+		return &rpcError{Code: -32001, Message: "unauthorized"}
+	case errors.Is(err, ErrForbidden):
+		return &rpcError{Code: -32003, Message: "forbidden"}
+	default:
+		return &rpcError{Code: -32603, Message: "internal error"}
+	}
+}
+
 func (server *Server) dispatch(ctx context.Context, request Request) (any, error) {
+	if request.Meta.Modern {
+		switch request.Method {
+		case "initialize", "ping", "logging/setLevel", "tasks/get", "tasks/result", "tasks/cancel", "tasks/list", "resources/subscribe", "resources/unsubscribe", "$/cancelRequest", "notifications/elicitation/complete":
+			return nil, protocolError{code: -32601, message: "method not found"}
+		}
+	}
 	switch request.Method {
+	case "server/discover":
+		return server.discover(), nil
 	case "initialize":
 		return server.initialize(), nil
+	case "subscriptions/listen":
+		if !request.Meta.Modern {
+			return nil, protocolError{code: -32601, message: "method not found"}
+		}
+		return server.listen(ctx, request)
 	case "ping":
 		return map[string]any{}, nil
 	case "$/cancelRequest":
@@ -222,7 +369,17 @@ func (server *Server) dispatch(ctx context.Context, request Request) (any, error
 	case "tasks/list":
 		return server.listTasks(ctx)
 	case "tools/list":
-		return server.listTools(), nil
+		result := server.listTools()
+		if request.Meta.Modern {
+			if tools, ok := result["tools"].([]any); ok {
+				for _, entry := range tools {
+					if value, ok := entry.(map[string]any); ok {
+						delete(value, "execution")
+					}
+				}
+			}
+		}
+		return result, nil
 	case "tools/call":
 		return server.callTool(ctx, request.Params)
 	case "resources/list":
@@ -290,7 +447,7 @@ func (server *Server) cancelRequest(request Request) error {
 	active := server.active[activeRequestKey{sessionID: request.Meta.SessionID, id: string(input.ID)}]
 	server.mu.RUnlock()
 	if active != nil {
-		active.cancel()
+		active.cancel(errClientCancelled)
 	}
 	return nil
 }
@@ -357,6 +514,9 @@ func (server *Server) listTools() map[string]any {
 	for _, name := range sortedKeys(server.tools) {
 		item := server.tools[name]
 		entry := map[string]any{"name": item.name, "description": item.description, "inputSchema": item.inputSchema} //nolint:goconst // protocol field names
+		if item.title != "" {
+			entry["title"] = item.title
+		}
 		if item.outputSchema != nil {
 			entry["outputSchema"] = item.outputSchema
 		}
@@ -381,7 +541,7 @@ func toolErrorResult() map[string]any {
 	}
 }
 
-func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any, error) {
+func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any, error) { //nolint:nestif // task and MRTR errors map to distinct protocol results
 	var input struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -399,7 +559,16 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 	if len(input.Arguments) == 0 {
 		input.Arguments = json.RawMessage("{}")
 	}
+	if request, ok := RequestFromContext(ctx); ok && request.Meta.Modern && request.Meta.Transport == "http" {
+		if err := validateToolParameterHeaders(item.inputSchema, input.Arguments, request.Meta.ParameterHeaders); err != nil {
+			return nil, err
+		}
+	}
+	//nolint:nestif // task errors must be converted to the legacy task contract
 	if input.Task != nil {
+		if request, ok := RequestFromContext(ctx); ok && request.Meta.Modern {
+			return nil, protocolError{code: -32602, message: "task execution extension is not enabled"}
+		}
 		if input.Task.TTL < 0 || input.Task.TTL > maxTaskTTLMillis {
 			return nil, protocolError{code: -32602, message: "invalid task TTL"}
 		}
@@ -407,6 +576,10 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 		task, err := server.startTask(ctx, ttl, func(taskCtx context.Context) (any, error) {
 			result, callErr := item.call(taskCtx, input.Arguments)
 			if callErr != nil {
+				var required InputRequiredError
+				if errors.As(callErr, &required) {
+					return nil, callErr
+				}
 				return toolErrorResult(), nil //nolint:nilerr // tool errors are protocol results
 			}
 			return result, nil
@@ -418,9 +591,109 @@ func (server *Server) callTool(ctx context.Context, params json.RawMessage) (any
 	}
 	result, err := item.call(ctx, input.Arguments)
 	if err != nil {
+		var required InputRequiredError
+		if errors.As(err, &required) {
+			return nil, err
+		}
 		return nil, toolResultError{result: toolErrorResult()}
 	}
 	return result, nil
+}
+
+func validateToolParameterHeaders(schema map[string]any, arguments json.RawMessage, headers map[string][]string) error {
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(arguments)))
+	decoder.UseNumber()
+	var values map[string]any
+	if err := decoder.Decode(&values); err != nil || values == nil {
+		return protocolError{code: -32602, message: "tool arguments must be an object"}
+	}
+	return validateToolParameterProperties(properties, values, headers)
+}
+
+func validateToolParameterProperties(properties, values map[string]any, headers map[string][]string) error {
+	for name, rawSchema := range properties {
+		property, ok := rawSchema.(map[string]any)
+		if !ok {
+			continue
+		}
+		value := values[name]
+		if rawHeader, exists := property["x-mcp-header"]; exists {
+			headerName, ok := rawHeader.(string)
+			if !ok || !matchesToolParameterHeader(value, property, headers[strings.ToLower(headerName)]) {
+				return protocolError{code: -32020, message: "tool parameter headers do not match request arguments"}
+			}
+		}
+		if nested, ok := property["properties"].(map[string]any); ok && value != nil {
+			object, ok := value.(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := validateToolParameterProperties(nested, object, headers); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func matchesToolParameterHeader(value any, property map[string]any, values []string) bool {
+	if value == nil {
+		return len(values) == 0
+	}
+	if len(values) != 1 {
+		return false
+	}
+	decoded, ok := decodeToolParameterHeader(values[0])
+	if !ok {
+		return false
+	}
+	switch property["type"] {
+	case "string":
+		text, ok := value.(string)
+		return ok && decoded == text
+	case "boolean":
+		boolean, ok := value.(bool)
+		return ok && decoded == strconv.FormatBool(boolean)
+	case "integer":
+		number, ok := value.(json.Number)
+		if !ok {
+			return false
+		}
+		bodyNumber, err := number.Float64()
+		if err != nil || math.IsInf(bodyNumber, 0) || math.IsNaN(bodyNumber) || math.Trunc(bodyNumber) != bodyNumber || math.Abs(bodyNumber) > 9007199254740991 {
+			return false
+		}
+		headerNumber, err := strconv.ParseFloat(decoded, 64)
+		return err == nil && !math.IsInf(headerNumber, 0) && !math.IsNaN(headerNumber) && math.Trunc(headerNumber) == headerNumber && math.Abs(headerNumber) <= 9007199254740991 && headerNumber == bodyNumber
+	default:
+		return false
+	}
+}
+
+func decodeToolParameterHeader(value string) (string, bool) {
+	for _, char := range []byte(value) {
+		if char != '\t' && (char < 0x20 || char > 0x7e) {
+			return "", false
+		}
+	}
+	const prefix, suffix = "=?base64?", "?="
+	hasPrefix := strings.HasPrefix(value, prefix)
+	hasSuffix := strings.HasSuffix(value, suffix)
+	if hasPrefix && hasSuffix {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(strings.TrimPrefix(value, prefix), suffix))
+		if err != nil || !utf8.Valid(decoded) {
+			return "", false
+		}
+		return string(decoded), true
+	}
+	if strings.Trim(value, " \t") != value {
+		return "", false
+	}
+	return value, true
 }
 
 func (server *Server) getTask(ctx context.Context, params json.RawMessage) (any, error) {
@@ -492,6 +765,12 @@ func (server *Server) listResources() map[string]any {
 	for _, uri := range sortedKeys(server.resources) {
 		item := server.resources[uri]
 		entry := map[string]any{uriField: item.URI, "name": item.Name, "description": item.Description, mimeTypeField: item.MIMEType}
+		if item.Title != "" {
+			entry["title"] = item.Title
+		}
+		if item.Annotations != nil {
+			entry["annotations"] = item.Annotations
+		}
 		if len(item.Icons) > 0 {
 			entry["icons"] = item.Icons
 		}
@@ -506,6 +785,12 @@ func (server *Server) listTemplates() map[string]any {
 	items := make([]any, 0, len(server.templates))
 	for _, item := range server.templates {
 		entry := map[string]any{"uriTemplate": item.URITemplate, "name": item.Name, "description": item.Description, mimeTypeField: item.MIMEType}
+		if item.Title != "" {
+			entry["title"] = item.Title
+		}
+		if item.Annotations != nil {
+			entry["annotations"] = item.Annotations
+		}
 		if len(item.Icons) > 0 {
 			entry["icons"] = item.Icons
 		}
@@ -542,9 +827,22 @@ func (server *Server) readResource(ctx context.Context, params json.RawMessage) 
 		}
 	}
 	if !static {
-		return nil, protocolError{code: -32004, message: "resource not found"}
+		code := legacyErrorResourceNotFound
+		if request, ok := RequestFromContext(ctx); ok && request.Meta.Modern {
+			code = jsonRPCErrorInvalidParams
+		}
+		return nil, protocolError{code: code, message: "resource not found"}
 	}
-	return map[string]any{"contents": []any{map[string]any{uriField: input.URI, mimeTypeField: item.MIMEType, "text": item.Text}}}, nil
+	content := map[string]any{uriField: input.URI}
+	if item.MIMEType != "" {
+		content[mimeTypeField] = item.MIMEType
+	}
+	if item.Blob != nil {
+		content["blob"] = base64.StdEncoding.EncodeToString(item.Blob)
+	} else {
+		content["text"] = item.Text
+	}
+	return map[string]any{"contents": []any{content}}, nil
 }
 
 func matchTemplate(template, uri string) (map[string]string, bool) {
@@ -576,7 +874,13 @@ func (server *Server) listPrompts() map[string]any {
 	items := make([]any, 0, len(server.prompts))
 	for _, name := range sortedKeys(server.prompts) {
 		item := server.prompts[name]
-		entry := map[string]any{"name": item.Name, "description": item.Description, "arguments": item.Arguments}
+		entry := map[string]any{"name": item.Name, "description": item.Description}
+		if len(item.Arguments) > 0 {
+			entry["arguments"] = item.Arguments
+		}
+		if item.Title != "" {
+			entry["title"] = item.Title
+		}
 		if len(item.Icons) > 0 {
 			entry["icons"] = item.Icons
 		}
@@ -597,7 +901,7 @@ func (server *Server) getPrompt(ctx context.Context, params json.RawMessage) (an
 	prompt, ok := server.prompts[input.Name]
 	server.mu.RUnlock()
 	if !ok {
-		return nil, protocolError{code: -32004, message: "prompt not found"}
+		return nil, protocolError{code: -32602, message: "invalid prompt name"}
 	}
 	messages := prompt.Messages
 	if prompt.Handler != nil {
@@ -609,7 +913,18 @@ func (server *Server) getPrompt(ctx context.Context, params json.RawMessage) (an
 	}
 	result := make([]any, 0, len(messages))
 	for _, message := range messages {
-		result = append(result, map[string]any{"role": message.Role, "content": map[string]string{"type": "text", "text": message.Text}})
+		if message.Role != "user" && message.Role != "assistant" {
+			return nil, protocolError{code: -32603, message: "prompt message role must be user or assistant"}
+		}
+		content := message.Content
+		if content == nil {
+			content = map[string]string{"type": "text", "text": message.Text}
+		}
+		result = append(result, map[string]any{"role": message.Role, "content": content})
 	}
-	return map[string]any{"messages": result}, nil
+	response := map[string]any{"messages": result}
+	if prompt.Description != "" {
+		response["description"] = prompt.Description
+	}
+	return response, nil
 }

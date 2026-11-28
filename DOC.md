@@ -1,13 +1,15 @@
 # go-mcp: API and developer guide
 
-Document status: current for MCP revision 2025-11-25.
+Document status: current for MCP revision 2026-07-28, with compatibility notes
+for the legacy 2025-11-25 protocol era.
 
 Module: go.osspkg.com/mcp
 
-go-mcp is a Model Context Protocol server library with one core and
-three transports: newline-delimited JSON over stdio, Streamable HTTP, and legacy
-SSE. Register tools, resources, and prompts, add middleware, and run all
-enabled transports through Run.
+go-mcp is a Model Context Protocol library with one server core and three
+transports: newline-delimited JSON over stdio, Streamable HTTP, and legacy SSE.
+It supports stateless 2026-07-28 requests and the earlier initialize-based
+2025-11-25 protocol era. Register tools, resources, and prompts, add
+middleware, and run enabled transports through Run.
 
 ## Contents
 
@@ -38,7 +40,7 @@ remain development-only.
 
 Supported features:
 
-- MCP 2025-11-25;
+- MCP 2026-07-28 modern requests and 2025-11-25 legacy compatibility;
 - JSON-RPC 2.0;
 - tools, resources, resource templates, and prompts;
 - stdio, Streamable HTTP, and legacy SSE;
@@ -155,13 +157,14 @@ func WithMiddleware(middleware ...Middleware) Option
 func WithCapabilities(capabilities map[string]any) Option
 ~~~
 
-Name and Version are required. Instructions are returned to the client during
-initialize. WithMiddleware preserves argument order: the first middleware in
-the list receives the request first.
+Name and Version are required. Instructions are returned by modern discovery
+and legacy initialization. WithMiddleware preserves argument order: the first
+middleware in the list receives the request first.
 
 `WithCapabilities` supplies additional fields for the `capabilities` object in
-the `initialize` response. Use it for application-defined or experimental
-features, or to explicitly configure a standard capability:
+modern discovery and the legacy `initialize` response. Use it for
+application-defined or experimental features, or to explicitly configure a
+standard capability:
 
 ~~~go
 server, err := mcp.New(info, mcp.WithCapabilities(map[string]any{
@@ -173,9 +176,10 @@ server, err := mcp.New(info, mcp.WithCapabilities(map[string]any{
 ~~~
 
 The map is copied when the server is created, so changing the caller's map
-later is safe. At `initialize`, built-in catalog, logging, and Tasks entries
-are added only when their top-level capability is not supplied; supplied
-top-level values take precedence and are not deep-merged.
+later is safe. Modern discovery reports modern catalog capabilities. Legacy
+initialization adds built-in catalog, logging, and Tasks entries only when the
+top-level capability is not supplied; supplied top-level values take
+precedence and are not deep-merged.
 
 New returns an error for empty required fields, a nil option, or nil middleware.
 The server does not create a transport by itself; pass transports to Run.
@@ -278,7 +282,8 @@ The first request seals this catalog. This is why registration belongs in
 startup code and why a late registration returns `mcp.ErrStarted`. A typical
 LLM interaction then follows these steps:
 
-1. The MCP client sends `initialize` and receives the server capabilities.
+1. A modern MCP client sends `server/discover`; a legacy client sends
+   `initialize`. Both receive the server capabilities appropriate to that era.
 2. The client asks for `tools/list`, `resources/list`,
    `resources/templates/list`, and `prompts/list` as supported by the server.
 3. The host application converts the discovered metadata into the model's
@@ -468,7 +473,7 @@ when the operation is appropriate, precise field descriptions, and conservative
 side-effect semantics help the model choose safely. Authorization belongs in
 middleware or application code; a tool description is not a security control.
 
-`RegisterToolWithOptions` adds the 2025-11-25 tool metadata fields:
+`RegisterToolWithOptions` adds tool metadata shared by both supported eras:
 
 ~~~go
 readOnly := true
@@ -483,7 +488,9 @@ The output structure is emitted as `outputSchema` automatically when it can be
 derived from the typed output; an explicit `ToolOptions.OutputSchema` overrides
 it. Tool annotations are hints, never authorization controls.
 
-Handlers can use client features without changing their typed signature:
+Handlers can use client features without changing their typed signature. The
+following direct request helpers work with legacy clients; modern handlers
+request input by returning `InputRequiredError` as shown above:
 
 ~~~go
 if request, ok := mcp.RequestFromContext(ctx); ok {
@@ -497,8 +504,8 @@ if request, ok := mcp.RequestFromContext(ctx); ok {
 }
 ~~~
 
-`tasks/get`, `tasks/result`, and `tasks/cancel` implement the experimental
-durable task flow. Add `"task":{"ttl":60000}` to a `tools/call` request to
+Legacy `tasks/get`, `tasks/result`, and `tasks/cancel` implement the experimental
+durable task flow. Add `"task":{"ttl":60000}` to a legacy `tools/call` request to
 receive a task handle immediately, then poll its status and result.
 Tasks created through MCP are scoped to the creating session: another session
 cannot list, inspect, retrieve results for, or cancel them by task ID.
@@ -535,9 +542,13 @@ JSON Schema is built from fields and tags:
 | `json:"name"` | required property name |
 | `json:"-"` | field is omitted |
 | `mcp:"description=..."` | property description |
+| `mcp:"header=Region"` | mirror this string, integer, or boolean input in `Mcp-Param-Region` on modern HTTP requests |
 
 Scalar types, pointers, nested structures, slices, and arrays are supported.
-Unsupported types and malformed tags fail during registration.
+Unsupported types and malformed tags fail during registration. Header-tagged
+fields must be statically reachable through object properties and cannot be
+inside arrays or schema compositions. The HTTP server validates each mirrored
+value against the tool arguments.
 
 A successful tools/call response contains the serialized output in
 structuredContent and in JSON text content. Input decoding and handler errors
@@ -645,27 +656,72 @@ status without disclosing secrets.
 
 ## 8. JSON-RPC and MCP methods
 
-Supported methods:
+### Protocol eras
+
+The server accepts two protocol eras. Modern `2026-07-28` requests carry
+`io.modelcontextprotocol/protocolVersion` and
+`io.modelcontextprotocol/clientCapabilities` in each request's `params._meta`;
+`clientInfo` is also sent by the client. `server/discover` reports supported
+versions, capabilities, and server identity. Successful modern results include
+`resultType`; cacheable results also include `ttlMs` and `cacheScope`. The
+modern core uses `subscriptions/listen` for opted-in change notifications and
+multi-round-trip results for client input. It does not use `initialize`,
+standalone server-initiated requests, `ping`, `logging/setLevel`, or the former
+resource subscribe methods.
+Clients treat an absent `resultType` as `complete` for compatibility with
+earlier modern servers.
+
+Legacy `2025-11-25` clients use `initialize` and the earlier session-based
+Streamable HTTP behavior. `client.Connect` probes discovery and falls back to
+`initialize` when the endpoint is legacy; `client.Initialize` remains available
+when an application explicitly wants that protocol era. Legacy Tasks are kept
+for compatibility. The optional `io.modelcontextprotocol/tasks` extension is
+not implemented or advertised for modern clients.
+
+Methods supported by the server:
 
 | Method | Purpose |
 | --- | --- |
-| initialize | handshake, protocol version, capabilities, and server info |
-| ping | availability check |
-| tools/list | registered tools and input schemas |
-| tools/call | invoke a typed tool |
-| resources/list | static resources |
-| resources/templates/list | URI templates |
-| resources/read | read a static or dynamic resource |
-| resources/subscribe, resources/unsubscribe | resource update subscriptions |
-| prompts/list | prompts and arguments |
-| prompts/get | retrieve prompt messages |
-| logging/setLevel | select the minimum log level |
-| tasks/get, tasks/result, tasks/cancel, tasks/list | durable task state and results |
+| `server/discover` | Modern protocol versions, capabilities, and server identity |
+| `tools/list`, `tools/call` | List and invoke registered tools (both eras) |
+| `resources/list`, `resources/templates/list`, `resources/read` | List and read resources (both eras) |
+| `prompts/list`, `prompts/get` | List and render prompts (both eras) |
+| `subscriptions/listen` | Modern filtered change-notification stream |
+| `initialize`, `ping`, `logging/setLevel` | Legacy handshake and methods |
+| `resources/subscribe`, `resources/unsubscribe` | Legacy resource subscriptions |
+| `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list` | Legacy durable Tasks |
 
-The initialize response declares protocol version 2025-11-25 and advertises
-tools, resources, prompts, logging, and task capabilities. Unknown methods receive -32601, invalid
-parameters receive -32602, and malformed JSON receives -32700. A JSON-RPC
-notification without an id does not require a response.
+Modern unknown methods receive -32601, invalid parameters receive -32602, and
+malformed JSON receives -32700. A JSON-RPC notification has no response; over
+modern Streamable HTTP, an accepted notification is acknowledged with HTTP 202
+and an empty body.
+
+Handlers can request another client round trip by returning
+`mcp.InputRequiredError` from `tools/call`, `resources/read`, or `prompts/get`:
+
+~~~go
+return nil, mcp.InputRequiredError{
+    InputRequests: map[string]mcp.InputRequest{
+        "approval": {
+            Method: "elicitation/create",
+            Params: map[string]any{
+                "mode": "form",
+                "message": "Continue?",
+                "requestedSchema": map[string]any{
+                    "type": "object",
+                    "properties": map[string]any{"confirm": map[string]any{"type": "boolean"}},
+                },
+            },
+        },
+    },
+    RequestState: "opaque-server-state",
+}
+~~~
+
+The client receives `resultType: "input_required"` and retries with a new
+JSON-RPC ID, `inputResponses`, and the unchanged `requestState`. Treat that
+state as opaque and protect it if it influences authorization or application
+state.
 
 ## 9. Transports
 
@@ -705,17 +761,22 @@ if err := server.Run(transport); err != nil {
 }
 ~~~
 
-POST /mcp accepts application/json. initialize creates an Mcp-Session-Id;
-subsequent requests must send the same header. The transport supports body
-limits, session TTL and maximum sessions, read/write/idle timeouts, and graceful
-shutdown. CORS is not enabled by default.
+Modern Streamable HTTP is stateless: each request uses `POST /mcp`, includes
+`MCP-Protocol-Version`, `Mcp-Method`, and where applicable `Mcp-Name`, and
+declares the same protocol version in `_meta`. The server checks mirrored
+headers against the request body. A request receives one JSON response or a
+request-scoped SSE stream; closing that stream cancels the request. Accepted
+notifications return `202 Accepted` with no body. Modern clients use
+`subscriptions/listen` for long-lived change notifications; there is no modern
+GET endpoint, session ID, or resumable `Last-Event-ID` stream.
 
-GET /mcp with Mcp-Session-Id opens a text/event-stream. Server notifications
-and server-initiated requests carry bounded, session-scoped event IDs. Clients
-can reconnect with Last-Event-ID; retained events are replayed. HTTP POST also
-accepts correlated JSON-RPC responses for server-initiated requests. Configure
-AllowedOrigins with an explicit allowlist; an unlisted non-empty Origin receives
-403.
+For 2025-11-25 compatibility, `initialize` can create an `Mcp-Session-Id` and
+subsequent requests can use the session-bound GET stream with bounded event
+history and `Last-Event-ID` resumption. That legacy path also supports
+server-initiated requests. The transport supports body limits, legacy session
+TTL and capacity, configured timeouts, and graceful shutdown. CORS is not
+enabled by default. Configure `AllowedOrigins` with the exact origins accepted
+by the endpoint; an unlisted non-empty Origin receives HTTP 403.
 
 To mount the handler in an existing mux:
 
@@ -860,10 +921,11 @@ shutdown under the caller's control.
 
 ### 9.5 MCP client
 
-`go.osspkg.com/mcp/client` is a client that can connect to every
-transport implemented by this repository. Create a transport, create a
-`client.Client`, start it with a lifecycle context, and complete the MCP
-handshake before catalog calls:
+`go.osspkg.com/mcp/client` connects to modern and legacy servers over the
+transports implemented by this repository. Create a transport, create a
+`client.Client`, start it with a lifecycle context, then call `Connect` before
+catalog calls. `Connect` uses `server/discover` when available and falls back to
+the legacy handshake when the probe identifies an older server:
 
 ~~~go
 transport, err := client.NewHTTPTransport("http://127.0.0.1:8080/mcp", client.HTTPConfig{})
@@ -872,7 +934,7 @@ mcpClient, err := client.New(transport)
 if err != nil { log.Fatal(err) }
 defer mcpClient.Close()
 if err := mcpClient.Start(ctx); err != nil { log.Fatal(err) }
-_, err = mcpClient.Initialize(ctx, client.InitializeParams{})
+err = mcpClient.Connect(ctx)
 if err != nil { log.Fatal(err) }
 tools, err := mcpClient.ListTools(ctx)
 if err != nil { log.Fatal(err) }
@@ -888,12 +950,17 @@ safe Scanner size for the current platform are rejected.
 child inherits the configured working directory and environment, writes
 diagnostics to `CommandConfig.Stderr`, and is terminated by the client
 context or `Close`.
-`ListResources`, `ReadResource`, `ListPrompts`, `GetPrompt`, `CallTool`, and
-Task helpers provide typed catalog operations. `CallRaw` remains available for
-new or application-specific MCP methods.
+`ListResources`, `ReadResource`, `ListPrompts`, `GetPrompt`, and `CallTool`
+provide typed catalog operations. `CallToolWithInputs`, `ReadResourceWithInputs`,
+and `GetPromptWithInputs` retry modern multi-round-trip requests with a fresh
+JSON-RPC ID. `Listen` opens the modern `subscriptions/listen` stream. Legacy
+Task helpers remain for compatibility. Use `Initialize` only when an
+application explicitly selects the old protocol era. `CallRaw` remains
+available for new or application-specific methods.
 
-Server-to-client methods are handled explicitly so applications decide what
-the client is allowed to do:
+Legacy server-initiated methods are handled explicitly so applications decide
+what the client is allowed to do. Modern servers request additional client
+input through MRTR results instead of these requests:
 
 ~~~go
 _ = mcpClient.OnRequest("roots/list", func(context.Context, json.RawMessage) (any, error) {
@@ -904,8 +971,8 @@ _ = mcpClient.OnNotification("notifications/progress", progressHandler)
 ~~~
 
 The client correlates concurrent requests by JSON-RPC ID, bounds HTTP/SSE
-responses, serializes stdio writes, bounds server-initiated handler concurrency
-to eight by default, and cancels pending calls on transport shutdown. Set
+responses, serializes stdio writes, bounds inbound handler concurrency to eight
+by default, and cancels pending calls on transport shutdown. Set
 `ClientConfig.MaxConcurrentHandlers` to choose a different positive bound;
 excess server requests receive an internal error and excess notifications are
 dropped. Streamable HTTP accepts both JSON and SSE POST responses. Legacy SSE
@@ -1148,14 +1215,17 @@ For your own tool, test:
 - [AGENTS.md](AGENTS.md) — development rules and required checks.
 - [skills/go-mcp/SKILL.md](skills/go-mcp/SKILL.md) — AI-assisted development
   workflow and API/lifecycle/configuration references.
-- [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-  — normative transport behavior.
+- [MCP 2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/index)
+  — current protocol behavior.
+- [MCP 2025-11-25 transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+  — legacy transport compatibility.
 - [LICENSE](LICENSE) — BSD 3-Clause License.
 
 ### Documentation changelog
 
 | Date | Change |
 | --- | --- |
+| 2026-11-28 | Updated the guide for modern stateless MCP 2026-07-28 requests, legacy 2025-11-25 compatibility, and the `resultType` fallback. |
 | 2026-09-19 | Added lazy child-process startup for stdio clients with context-bound termination and stderr isolation. |
 | 2026-09-19 | Added the stdlib-only MCP client package and runnable client example for stdio, Streamable HTTP, and legacy SSE. |
 | 2026-09-19 | Replaced handwritten model JSON methods with generated easyjson serializers. |

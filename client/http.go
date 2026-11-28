@@ -9,24 +9,49 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	stdhttp "net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
+	maxSafeInteger                = 9007199254740991
 	defaultMaxResponseBytes int64 = 1 << 20
 	defaultReconnectDelay         = 100 * time.Millisecond
 	maxErrorBodyBytes             = 4096
 	eventScannerBuffer            = 4096
 )
+
+var errFinalSSEResponseReceived = errors.New("mcp/client: final SSE response received")
+
+type transportRequestMetadata struct {
+	version string
+	method  string
+	name    string
+}
+
+type httpStatusError struct {
+	code   int
+	status string
+	body   string
+}
+
+func (err *httpStatusError) Error() string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf("mcp/client: http status %s: %s", err.status, err.body)
+}
 
 // HTTPConfig configures the Streamable HTTP client transport.
 type HTTPConfig struct {
@@ -36,26 +61,28 @@ type HTTPConfig struct {
 	ReconnectDelay   time.Duration
 }
 
-// HTTPTransport implements the MCP Streamable HTTP transport, including the
-// GET event stream used for server notifications and server-initiated calls.
+// HTTPTransport implements modern stateless Streamable HTTP and the legacy
+// session-bound GET event stream used by older servers.
 type HTTPTransport struct {
 	endpoint string
 	config   HTTPConfig
 
-	mu            sync.Mutex
-	started       bool
-	closed        bool
-	cancel        context.CancelFunc
-	ctx           context.Context
-	receiver      Receiver
-	sessionID     string
-	lastEventID   string
-	eventsStarted bool
-	closeOnce     sync.Once
-	ready         chan struct{}
-	readyOnce     sync.Once
-	eventsErr     chan error
-	eventsErrOnce sync.Once
+	mu             sync.Mutex
+	started        bool
+	closed         bool
+	cancel         context.CancelFunc
+	ctx            context.Context
+	receiver       Receiver
+	sessionID      string
+	lastEventID    string
+	toolHeaders    map[string][]toolParamHeader
+	toolCacheReady bool
+	eventsStarted  bool
+	closeOnce      sync.Once
+	ready          chan struct{}
+	readyOnce      sync.Once
+	eventsErr      chan error
+	eventsErrOnce  sync.Once
 }
 
 // NewHTTPTransport creates a client for a Streamable HTTP MCP endpoint.
@@ -77,14 +104,15 @@ func NewHTTPTransport(endpoint string, config HTTPConfig) (*HTTPTransport, error
 		config.ReconnectDelay = defaultReconnectDelay
 	}
 	config.Headers = config.Headers.Clone()
-	return &HTTPTransport{endpoint: parsed.String(), config: config, ready: make(chan struct{}), eventsErr: make(chan error, 1)}, nil
+	return &HTTPTransport{endpoint: parsed.String(), config: config, ready: make(chan struct{}), eventsErr: make(chan error, 1), toolHeaders: map[string][]toolParamHeader{}}, nil
 }
 
 // Ready returns a channel closed when Start has registered its receiver.
 func (transport *HTTPTransport) Ready() <-chan struct{} { return transport.ready }
 
 // Start registers the receiver and waits until the parent context is done.
-// The event stream is opened after the initialize response supplies a session.
+// Legacy event streams open after initialize supplies a session; modern
+// requests carry their notifications on their own response streams.
 func (transport *HTTPTransport) Start(ctx context.Context, receiver Receiver) error { //nolint:contextcheck // transport lifetime is owned by caller context
 	if transport == nil {
 		return ErrClosed
@@ -120,7 +148,7 @@ func (transport *HTTPTransport) Start(ctx context.Context, receiver Receiver) er
 
 // Send posts one JSON-RPC message. A non-empty response body is returned for
 // request/response POSTs; asynchronous events are delivered through Receiver.
-func (transport *HTTPTransport) Send(ctx context.Context, payload []byte) ([]byte, error) { //nolint:contextcheck // request context is intentionally caller-owned
+func (transport *HTTPTransport) Send(ctx context.Context, payload []byte) ([]byte, error) { //nolint:contextcheck,gocyclo,nestif,revive // request context is caller-owned; HTTP response forms are handled here
 	if transport == nil {
 		return nil, ErrClosed
 	}
@@ -137,16 +165,41 @@ func (transport *HTTPTransport) Send(ctx context.Context, payload []byte) ([]byt
 		return nil, ErrNotStarted
 	}
 	sessionID := transport.sessionID
+	transportCtx := transport.ctx
 	transport.mu.Unlock()
-	req, err := stdhttp.NewRequestWithContext(ctx, stdhttp.MethodPost, transport.endpoint, bytes.NewReader(payload)) //nolint:gosec // endpoint is validated by the constructor
+	sendCtx, cancel := context.WithCancel(ctx)
+	stopTransportCancel := context.AfterFunc(transportCtx, cancel)
+	defer func() {
+		stopTransportCancel()
+		cancel()
+	}()
+	req, err := stdhttp.NewRequestWithContext(sendCtx, stdhttp.MethodPost, transport.endpoint, bytes.NewReader(payload)) //nolint:gosec // endpoint is validated by the constructor
 	if err != nil {
 		return nil, err
 	}
 	transport.applyHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if sessionID != "" {
+	metadata := requestTransportMetadata(payload)
+	if metadata.version != "" {
+		req.Header.Set("MCP-Protocol-Version", metadata.version)
+	}
+	//nolint:nestif // modern routing headers and legacy session headers are mutually exclusive
+	if metadata.version == modernVersion {
+		req.Header.Set("Mcp-Method", metadata.method)
+		if metadata.name != "" {
+			req.Header.Set("Mcp-Name", encodeHeaderValue(metadata.name))
+		}
+		if metadata.method == "tools/call" {
+			if err := transport.addToolParameterHeaders(req, payload, metadata.name); err != nil {
+				return nil, err
+			}
+		}
+	} else if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)
+		if metadata.version == "" {
+			req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+		}
 	}
 	resp, err := transport.config.Client.Do(req) //nolint:bodyclose,gosec // the SSE branch transfers body ownership to readResponseEvents
 	if err != nil {
@@ -155,12 +208,14 @@ func (transport *HTTPTransport) Send(ctx context.Context, payload []byte) ([]byt
 	mediaType, _, mediaTypeErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if mediaTypeErr == nil && mediaType == "text/event-stream" {
 		requestID := responseID(payload)
-		streamCtx, cancel := context.WithCancel(ctx)
-		go func() {
-			defer cancel()
-			_ = transport.readResponseEvents(streamCtx, resp.Body, requestID)
-		}()
-		return nil, nil
+		err := transport.readResponseEvents(sendCtx, resp.Body, requestID)
+		if errors.Is(err, errFinalSSEResponseReceived) {
+			return nil, nil
+		}
+		if err == nil {
+			return nil, errors.New("mcp/client: SSE response ended before the final JSON-RPC response")
+		}
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, responseLimit(transport.config.MaxResponseBytes)))
@@ -177,7 +232,19 @@ func (transport *HTTPTransport) Send(ctx context.Context, payload []byte) ([]byt
 		if json.Unmarshal(body, &envelope) == nil && envelope.JSONRPC == rpcVersion {
 			return body, nil
 		}
-		return nil, fmt.Errorf("mcp/client: http status %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return nil, &httpStatusError{code: resp.StatusCode, status: resp.Status, body: strings.TrimSpace(string(body))}
+	}
+	//nolint:nestif // notification and request responses have different content requirements
+	if metadata.version == modernVersion {
+		if len(responseID(payload)) == 0 {
+			if resp.StatusCode != stdhttp.StatusAccepted || len(body) != 0 {
+				return nil, errors.New("mcp/client: accepted modern HTTP notifications must return 202 with an empty body")
+			}
+			return body, nil
+		}
+		if mediaTypeErr != nil || mediaType != "application/json" || resp.StatusCode != stdhttp.StatusOK {
+			return nil, errors.New("mcp/client: modern HTTP requests require a 200 JSON or SSE response")
+		}
 	}
 	if sessionID == "" {
 		if discovered := resp.Header.Get("Mcp-Session-Id"); discovered != "" {
@@ -202,6 +269,269 @@ func responseID(payload []byte) json.RawMessage {
 	return envelope.ID
 }
 
+func requestTransportMetadata(payload []byte) transportRequestMetadata {
+	var request struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string                     `json:"name"`
+			URI  string                     `json:"uri"`
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(payload, &request) != nil {
+		return transportRequestMetadata{}
+	}
+	version, method, name := "", request.Method, request.Params.Name
+	if method == "resources/read" {
+		name = request.Params.URI
+	}
+	_ = json.Unmarshal(request.Params.Meta["io.modelcontextprotocol/protocolVersion"], &version)
+	return transportRequestMetadata{version: version, method: method, name: name}
+}
+
+func encodeHeaderValue(value string) string {
+	unsafe := strings.TrimSpace(value) != value || strings.HasPrefix(value, "=?base64?") && strings.HasSuffix(value, "?=")
+	for _, char := range []byte(value) {
+		if char < 0x20 || char > 0x7e {
+			unsafe = true
+			break
+		}
+	}
+	if !unsafe {
+		return value
+	}
+	return "=?base64?" + base64.StdEncoding.EncodeToString([]byte(value)) + "?="
+}
+
+type toolParamHeader struct {
+	name string
+	path []string
+	kind string
+}
+
+func (transport *HTTPTransport) cacheToolDefinitions(tools []Tool) []Tool {
+	cache := make(map[string][]toolParamHeader, len(tools))
+	filtered := make([]Tool, 0, len(tools))
+	for _, tool := range tools {
+		headers, err := collectToolParameterHeaders(tool.InputSchema)
+		if err != nil {
+			continue
+		}
+		filtered = append(filtered, tool)
+		if len(headers) > 0 {
+			cache[tool.Name] = headers
+		}
+	}
+	transport.mu.Lock()
+	transport.toolHeaders = cache
+	transport.toolCacheReady = true
+	transport.mu.Unlock()
+	return filtered
+}
+
+func (transport *HTTPTransport) hasToolDefinitions() bool {
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	return transport.toolCacheReady
+}
+
+func collectToolParameterHeaders(schema map[string]any) ([]toolParamHeader, error) {
+	if schema == nil {
+		return nil, nil
+	}
+	if schema["type"] != "object" {
+		return nil, errors.New("tool inputSchema must be an object schema")
+	}
+	collector := toolHeaderCollector{seen: map[string]struct{}{}}
+	if err := collector.walk(schema, nil, true); err != nil {
+		return nil, err
+	}
+	return collector.headers, nil
+}
+
+type toolHeaderCollector struct {
+	seen    map[string]struct{}
+	headers []toolParamHeader
+}
+
+func (collector *toolHeaderCollector) walk(value any, path []string, reachable bool) error {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return collector.walkList(value, path)
+	}
+	if err := collector.add(object, path, reachable); err != nil {
+		return err
+	}
+	return collector.walkChildren(object, path, reachable)
+}
+
+func (collector *toolHeaderCollector) add(object map[string]any, path []string, reachable bool) error {
+	rawName, exists := object["x-mcp-header"]
+	if !exists {
+		return nil
+	}
+	name, nameOK := rawName.(string)
+	kind, typeOK := object["type"].(string)
+	if !reachable || len(path) == 0 || !nameOK || !validHeaderToken(name) || !typeOK || kind != "string" && kind != "integer" && kind != "boolean" {
+		return errors.New("invalid x-mcp-header annotation")
+	}
+	key := strings.ToLower(name)
+	if _, duplicate := collector.seen[key]; duplicate {
+		return errors.New("duplicate x-mcp-header annotation")
+	}
+	collector.seen[key] = struct{}{}
+	collector.headers = append(collector.headers, toolParamHeader{name: name, path: append([]string(nil), path...), kind: kind})
+	return nil
+}
+
+func (collector *toolHeaderCollector) walkChildren(object map[string]any, path []string, reachable bool) error {
+	for key, child := range object {
+		if key == "properties" {
+			if err := collector.walkProperties(child, path, reachable); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := collector.walkList(child, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (collector *toolHeaderCollector) walkProperties(value any, path []string, reachable bool) error {
+	properties, ok := value.(map[string]any)
+	if !ok {
+		return errors.New("invalid properties schema")
+	}
+	for property, schema := range properties {
+		childPath := append(append([]string(nil), path...), property)
+		if err := collector.walk(schema, childPath, reachable); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (collector *toolHeaderCollector) walkList(value any, path []string) error {
+	if object, ok := value.(map[string]any); ok {
+		return collector.walk(object, path, false)
+	}
+	values, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	for _, child := range values {
+		if err := collector.walk(child, path, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validHeaderToken(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, char := range []byte(value) {
+		if char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(char)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (transport *HTTPTransport) addToolParameterHeaders(request *stdhttp.Request, payload []byte, name string) error {
+	transport.mu.Lock()
+	headers := append([]toolParamHeader(nil), transport.toolHeaders[name]...)
+	transport.mu.Unlock()
+	if len(headers) == 0 {
+		return nil
+	}
+	var message struct {
+		Params struct {
+			Arguments json.RawMessage `json:"arguments"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(payload, &message); err != nil {
+		return err
+	}
+	arguments := map[string]any{}
+	if len(message.Params.Arguments) > 0 {
+		decoder := json.NewDecoder(bytes.NewReader(message.Params.Arguments))
+		decoder.UseNumber()
+		if err := decoder.Decode(&arguments); err != nil {
+			return fmt.Errorf("mcp/client: invalid tool arguments for HTTP headers: %w", err)
+		}
+	}
+	for _, header := range headers {
+		var value any = arguments
+		for _, key := range header.path {
+			object, ok := value.(map[string]any)
+			if !ok {
+				value = nil
+				break
+			}
+			value = object[key]
+		}
+		if value == nil {
+			continue
+		}
+		text, err := headerValue(value, header.kind)
+		if err != nil {
+			return fmt.Errorf("mcp/client: tool argument %s: %w", strings.Join(header.path, "."), err)
+		}
+		request.Header.Set("Mcp-Param-"+header.name, encodeHeaderValue(text))
+	}
+	return nil
+}
+
+func headerValue(value any, kind string) (string, error) {
+	switch kind {
+	case "string":
+		text, ok := value.(string)
+		if !ok {
+			return "", errors.New("must be a string")
+		}
+		return text, nil
+	case "boolean":
+		boolean, ok := value.(bool)
+		if !ok {
+			return "", errors.New("must be a boolean")
+		}
+		return strconv.FormatBool(boolean), nil
+	case "integer":
+		var integer int64
+		switch number := value.(type) {
+		case json.Number:
+			parsed, err := number.Int64()
+			if err != nil {
+				floatValue, floatErr := number.Float64()
+				if floatErr != nil || math.Trunc(floatValue) != floatValue || math.Abs(floatValue) > 9007199254740991 {
+					return "", errors.New("must be a safe integer")
+				}
+				integer = int64(floatValue)
+			} else {
+				integer = parsed
+			}
+		case float64:
+			if math.Trunc(number) != number || math.Abs(number) > 9007199254740991 {
+				return "", errors.New("must be a safe integer")
+			}
+			integer = int64(number)
+		default:
+			return "", errors.New("must be an integer")
+		}
+		if math.Abs(float64(integer)) > maxSafeInteger {
+			return "", errors.New("must be a safe integer")
+		}
+		return strconv.FormatInt(integer, 10), nil
+	default:
+		return "", errors.New("unsupported header parameter type")
+	}
+}
+
 func (transport *HTTPTransport) readResponseEvents(ctx context.Context, body io.ReadCloser, requestID json.RawMessage) error {
 	defer func() { _ = body.Close() }()
 	scanner := bufio.NewScanner(body)
@@ -223,7 +553,7 @@ func (transport *HTTPTransport) readResponseEvents(ctx context.Context, body io.
 			return err
 		}
 		if sameResponseID(payload, requestID) {
-			return context.Canceled
+			return errFinalSSEResponseReceived
 		}
 		return nil
 	}
@@ -313,6 +643,7 @@ func (transport *HTTPTransport) readEvents(ctx context.Context) error {
 	transport.applyHeaders(req)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Mcp-Session-Id", sessionID)
+	req.Header.Set("MCP-Protocol-Version", "2025-11-25")
 	if lastID != "" {
 		req.Header.Set("Last-Event-ID", lastID)
 	}
