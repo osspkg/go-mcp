@@ -34,10 +34,9 @@ middleware и запускаете включённые транспорты ч�
 ## 1. Назначение и границы
 
 go-mcp предназначена для разработчиков, которым нужно встроить MCP-сервер в
-CLI, локальный агент или HTTP-сервис. Сериализаторы моделей генерируются через
-`github.com/mailru/easyjson`; остальной runtime-код использует стандартную
-библиотеку Go. Линтеры и инструменты разработки не становятся зависимостями
-приложения.
+CLI, локальный агент или HTTP-сервис. Сериализация моделей и остальной
+runtime-код используют стандартную библиотеку Go. Линтеры и инструменты
+разработки не становятся зависимостями приложения.
 
 Поддерживаются:
 
@@ -84,17 +83,15 @@ type Transport interface {
 
 ## 3. Быстрый старт
 
-Ниже приведён минимальный typed tool сервер на stdio. Модели инструмента
-являются указателями на пользовательские структуры и реализуют
-json.Unmarshaler/json.Marshaler (обычно это делает encoding/json через явные
-методы).
+Ниже приведён минимальный typed tool сервер на stdio. Входная модель должна
+быть указателем на структуру. `encoding/json` сериализует вход и выход по
+структурным тегам; библиотека также учитывает пользовательские JSON-методы.
 
 ~~~go
 package main
 
 import (
     "context"
-    "encoding/json"
     "fmt"
     "os"
 
@@ -102,15 +99,11 @@ import (
     "go.osspkg.com/mcp/stdio"
 )
 
-//go:generate go run github.com/mailru/easyjson/easyjson models.go
-
-//easyjson:json
 type AddInput struct {
     A int `json:"a" mcp:"description=Первое слагаемое"`
     B int `json:"b" mcp:"description=Второе слагаемое"`
 }
 
-//easyjson:json
 type AddOutput struct {
     Result int `json:"result"`
 }
@@ -437,12 +430,10 @@ prompt клиент отправляет `prompts/get` со строковыми
 Generic input/output делают wire-контракт явным:
 
 ~~~go
-//easyjson:json
 type LookupInput struct {
     ID string `json:"id" mcp:"description=Идентификатор клиента"`
 }
 
-//easyjson:json
 type LookupOutput struct {
     Name  string `json:"name"`
     Level string `json:"level"`
@@ -494,12 +485,12 @@ request-scoped notifications. Legacy-методы `tasks/get`, `tasks/result` и
 Основной API инструмента — generic-функция:
 
 ~~~go
-type ToolHandler[In json.Unmarshaler, Out json.Marshaler] func(
+type ToolHandler[In any, Out any] func(
     context.Context,
     In,
 ) (Out, error)
 
-func RegisterTool[In json.Unmarshaler, Out json.Marshaler](
+func RegisterTool[In any, Out any](
     server *Server,
     name string,
     description string,
@@ -507,10 +498,11 @@ func RegisterTool[In json.Unmarshaler, Out json.Marshaler](
 ) error
 ~~~
 
-In и Out должны быть указателями на структуры приложения. Пометьте модели
-`//easyjson:json` и сгенерируйте стандартные методы `UnmarshalJSON` и
-`MarshalJSON` через easyjson. Это делает контракт явным и позволяет
-валидировать JSON-кодек при регистрации.
+In должен быть указателем на структуру, чтобы библиотека построила входную
+JSON Schema. Для сериализации входа и выхода используется `encoding/json` и
+теги `json`; пользовательские `MarshalJSON`/`UnmarshalJSON` учитываются.
+Выходная схема автоматически строится для указателя на структуру или может
+быть задана явно в `ToolOptions`.
 
 JSON Schema строится из полей и тегов:
 
@@ -604,8 +596,11 @@ callback получает аргументы prompts/get и может верн�
 
 ## 7. Middleware и авторизация
 
-Middleware применяется к initialize, discovery-методам и вызовам каталога
-одинаково на всех транспортах. Пример bearer-проверки:
+Middleware применяется к каждому JSON-RPC MCP-запросу, включая initialize,
+discovery и вызовы каталога. Transport handshake — отдельный этап; в частности,
+GET /sse для legacy SSE не запускает MCP middleware. Для проверки handshake
+перед выделением сессии используйте `sse.Config.AuthorizeSession`. Пример
+bearer-проверки JSON-RPC-запроса:
 
 ~~~go
 func requireToken(next mcp.Handler) mcp.Handler {
@@ -631,7 +626,9 @@ server, err := mcp.New(info, mcp.WithMiddleware(requireToken))
 | прочая ошибка | -32603 или безопасная tool error | 200/500 по контексту |
 
 Для stdio эти ошибки остаются JSON-RPC ошибками; HTTP/SSE добавляют
-соответствующий статус, не раскрывая секреты.
+соответствующий статус, не раскрывая секреты. Для JSON-RPC-ответа legacy
+HTTP/SSE проверяют только верхнеуровневый `error.code`; совпадающий код внутри
+успешного `structuredContent` не меняет HTTP status.
 
 ## 8. JSON-RPC и методы MCP
 
@@ -753,10 +750,13 @@ ID или возобновление через `Last-Event-ID`.
 Для совместимости с 2025-11-25 `initialize` может создать `Mcp-Session-Id`, а
 последующие запросы могут использовать сессионный GET-поток с ограниченной
 историей и возобновлением через `Last-Event-ID`. Этот legacy-путь поддерживает
-server-initiated requests. Транспорт также ограничивает размер тела, TTL и
-ёмкость legacy-сессий, использует настроенные таймауты и выполняет graceful
-shutdown. CORS не включается автоматически. Укажите точные разрешённые origins
-в `AllowedOrigins`; непустой Origin вне списка получает 403.
+server-initiated requests. Сервер возвращает session ID только после успешного
+ответа на корректный JSON-RPC 2.0 запрос `initialize` с ID; некорректные
+запросы, уведомления без ID и отказы middleware не создают сессию. Транспорт также
+ограничивает размер тела, TTL и ёмкость legacy-сессий, использует настроенные
+таймауты и выполняет graceful shutdown. CORS не включается автоматически.
+Укажите точные разрешённые origins в `AllowedOrigins`; непустой Origin вне
+списка получает 403, а запросы с несколькими Origin отклоняются.
 
 Для встраивания в существующий mux используйте:
 
@@ -811,7 +811,13 @@ text/event-stream для доставки. На каждую сессию соз
 goroutine завершается. Сессия также удаляется при разрыве клиента.
 При остановке transport все активные сессии закрываются и cleanup завершается
 сразу. Если SSE handler смонтирован в HTTP server приложения, вызовите `Close`,
-когда он больше не нужен.
+когда он больше не нужен. Укажите `AllowedOrigins` с точными разрешёнными
+browser origins для `/sse` и `/message`; непустой Origin вне списка получает
+403, а дублированные Origin отклоняются. `AuthorizeSession` проверяется на
+GET /sse до выделения сессии. MCP middleware защищает JSON-RPC методы, но не
+запускается для этого transport handshake. Для отказа возвращайте
+`mcp.ErrUnauthorized` или `mcp.ErrForbidden`. Если callback равен nil, создание
+сессий остаётся публичным.
 
 HTTP transport можно создать с legacy SSE на одном listener:
 
@@ -826,14 +832,15 @@ transport := mcphttp.NewTransportWithSSE(
 
 ~~~go
 type Config struct {
-    Address      string
-    Path         string
-    MaxBodyBytes int64
-    SessionTTL   time.Duration
-    MaxSessions  int
-    ReadTimeout  time.Duration
-    WriteTimeout time.Duration
-    IdleTimeout  time.Duration
+    Address        string
+    Path           string
+    AllowedOrigins []string
+    MaxBodyBytes   int64
+    SessionTTL     time.Duration
+    MaxSessions    int
+    ReadTimeout    time.Duration
+    WriteTimeout   time.Duration
+    IdleTimeout    time.Duration
 }
 
 func DefaultConfig() Config
@@ -847,15 +854,17 @@ MessagePath:
 
 ~~~go
 type Config struct {
-    Address      string
-    SSEPath      string
-    MessagePath  string
-    MaxBodyBytes int64
-    SessionTTL   time.Duration
-    MaxSessions  int
-    ReadTimeout  time.Duration
-    WriteTimeout time.Duration
-    IdleTimeout  time.Duration
+    Address          string
+    SSEPath          string
+    MessagePath      string
+    AllowedOrigins   []string
+    AuthorizeSession func(*http.Request) error
+    MaxBodyBytes     int64
+    SessionTTL       time.Duration
+    MaxSessions      int
+    ReadTimeout      time.Duration
+    WriteTimeout     time.Duration
+    IdleTimeout      time.Duration
 }
 
 func DefaultConfig() Config
@@ -863,6 +872,10 @@ func NewTransport(config Config) *Transport
 func NewHandler(server *mcp.Server, config Config) (*Handler, error)
 func (h *Handler) Close()
 ~~~
+
+При использовании `NewTransportWithSSE` пустой список SSE `AllowedOrigins`
+наследует список из Streamable HTTP `AllowedOrigins`. У отдельного SSE
+transport используется его собственный список.
 
 `Content-Type: application/json` может содержать параметры, например
 `charset=utf-8`. JSON-RPC ID допускает строку, число или null; параметры MCP
@@ -1207,6 +1220,7 @@ make lint проверяет форматирование, vet и статиче
 | 2026-11-28 | Руководство обновлено для stateless-запросов MCP 2026-07-28, legacy-совместимости с 2025-11-25 и fallback для отсутствующего `resultType`. |
 | 2026-09-19 | Добавлен ленивый запуск stdio-сервера как дочернего процесса с остановкой по context и отдельным stderr. |
 | 2026-09-19 | Добавлены stdlib-only MCP-клиент и runnable client example для stdio, Streamable HTTP и legacy SSE. |
+| 2026-11-29 | Сгенерированные easyjson-сериализаторы заменены стандартным encoding/json. |
 | 2026-09-19 | Ручные JSON-методы моделей заменены сгенерированными сериализаторами easyjson. |
 | 2026-09-19 | Для SSE добавлена фоновая очистка истёкших сессий и завершение связанных потоков. |
 | 2026-09-19 | Добавлено подробное API-описание, сценарии использования и lifecycle guidance. |

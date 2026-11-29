@@ -15,8 +15,8 @@ APIs. The module path is `go.osspkg.com/mcp`; the modern MCP revision is
 | `mcp/config` | Flat env/YAML configuration and transport assembly |
 | `mcp/client` | Client core plus stdio, Streamable HTTP, and SSE transports |
 
-The root package must not import transport packages. Runtime dependencies are
-standard-library-based except for generated easyjson model serialization.
+The root package must not import transport packages. Runtime serialization and
+other runtime behavior use the Go standard library.
 
 ## Server construction and registration
 
@@ -67,18 +67,15 @@ Check each registration error; do not ignore duplicate or validation failures.
 
 ## Typed tools and schema
 
-`RegisterTool` infers `In` and `Out` from the handler. Both are pointers to
-structs implementing the standard JSON interfaces:
+`RegisterTool` infers `In` and `Out` from the handler. `In` must be a pointer to
+a struct so its input schema can be derived. `encoding/json` serializes values
+using their struct tags and honors any custom JSON methods:
 
 ```go
-//go:generate go run github.com/mailru/easyjson/easyjson models.go
-
-//easyjson:json
 type Input struct {
 	Name string `json:"name" mcp:"description=Person name"`
 }
 
-//easyjson:json
 type Output struct {
 	Greeting string `json:"greeting"`
 }
@@ -103,7 +100,7 @@ Schema rules are intentionally small and deterministic:
 
 ## Middleware and errors
 
-Middleware runs around every MCP request. The request includes the method,
+Middleware runs around every JSON-RPC MCP request. The request includes the method,
 raw params, transport name, session ID, and copied HTTP headers where the
 transport has headers.
 
@@ -123,6 +120,28 @@ server, err := mcp.New(info, mcp.WithMiddleware(requireToken))
 Return `mcp.ErrUnauthorized` or `mcp.ErrForbidden` for auth decisions. The
 JSON-RPC response uses safe messages/codes; HTTP transports additionally use
 401/403 where the request path can express an HTTP status.
+
+## Transport authorization and legacy sessions
+
+MCP middleware runs for JSON-RPC requests, not every HTTP endpoint. Legacy
+SSE GET `/sse` is a transport handshake that allocates a session before a
+JSON-RPC request reaches middleware. For a protected server, configure
+`sse.Config.AuthorizeSession` to apply the same authentication or authorization
+decision before allocation. Return `mcp.ErrUnauthorized` or `mcp.ErrForbidden`
+for expected denials. A nil callback intentionally leaves legacy SSE session
+creation public.
+
+The Streamable HTTP legacy path should allocate `Mcp-Session-Id` only after a
+valid JSON-RPC 2.0 `initialize` request with an ID receives a successful
+`result`. Malformed requests, notifications, and middleware rejections must not
+allocate a session. For HTTP status mapping, parse only the top-level JSON-RPC
+`error.code`; never search serialized response bytes, because successful
+`structuredContent` may contain a nested code with the same value.
+
+`AllowedOrigins` is an exact allow-list for non-empty Origin headers. In the
+combined HTTP/SSE transport, an empty SSE allow-list inherits HTTP
+`AllowedOrigins`. Origin checks are not a substitute for the SSE authorization
+callback.
 
 ## Protocol surface
 

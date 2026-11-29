@@ -19,7 +19,24 @@ server, err := mcp.New(
 )
 ```
 
+Legacy SSE has a GET `/sse` handshake outside the MCP middleware pipeline.
+When protecting SSE, set `sse.Config.AuthorizeSession` to perform the equivalent
+credential check before session allocation; return `mcp.ErrUnauthorized` or
+`mcp.ErrForbidden` for rejected requests. A nil callback keeps the endpoint
+public. For the token check above, the corresponding callback can be:
+
+```go
+sse.Config{
+	AuthorizeSession: func(request *http.Request) error {
+		if request.Header.Get("Authorization") != "Bearer example-token" {
+			return mcp.ErrUnauthorized
+		}
+		return nil
+	},
+}
+```
+
 Use `mcp.ErrForbidden` for an authenticated caller without permission. The
 core emits safe JSON-RPC errors; HTTP transports also return 401/403 where
-applicable. The full runnable sample is
-[`example/middleware/main.go`](../../../example/middleware/main.go).
+applicable. For more detail, see the local [API reference](../references/api_reference.md)
+and [transport examples](transports.md).

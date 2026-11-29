@@ -14,9 +14,9 @@ porting comparison.
 
 ## Non-negotiable constraints
 
-- Generated model serialization uses `github.com/mailru/easyjson`; all other runtime code remains standard-library-only. Do not add YAML,
-  HTTP, JSON-RPC, logging, or signal dependencies; the repository implements
-  those boundaries with the standard library.
+- Model serialization and all other runtime code use the Go standard library.
+  Do not add YAML, HTTP, JSON-RPC, logging, or signal dependencies; the
+  repository implements those boundaries with the standard library.
 - Target MCP revision is `2026-07-28` for modern requests and preserve
   `2025-11-25` as the initialize-based legacy era. Modern Streamable HTTP is
   stateless POST; SSE and the 2025 session-based HTTP flow are compatibility
@@ -29,8 +29,9 @@ porting comparison.
 - Preserve request contexts through middleware, typed tool handlers, dynamic
   resources, prompts, and transport shutdown. Never write diagnostics to the
   stdio protocol writer.
-- Public identifiers need accurate godoc. Keep examples buildable with
-  `go test ./...` and avoid examples that require network services or secrets.
+- Public identifiers need accurate godoc. Keep examples buildable with the
+  target project's Go test suite and avoid examples that require network
+  services or secrets.
 
 ## Runtime and API decisions
 
@@ -56,37 +57,45 @@ porting comparison.
   `ttlMs` and `cacheScope`. HTTP requests mirror protocol version and method
   metadata into required headers, and accepted notifications return 202 with
   no body.
-- Typed tools use `RegisterTool[In, Out]` inference. `In` and `Out` are
-  pointers to structs implementing `json.Unmarshaler` and `json.Marshaler`.
-  `json` tags define wire names and required fields (`omitempty` makes a field
-  optional); `mcp:"description=..."` populates schema descriptions, and
+- Typed tools use `RegisterTool[In, Out]` inference. `In` must be a pointer to
+  a struct; `encoding/json` handles input and output using standard `json`
+  tags and honors custom JSON methods. `omitempty` makes a field optional;
+  `mcp:"description=..."` populates schema descriptions, and
   `mcp:"header=..."` opts a primitive tool input into modern HTTP header
   mirroring and validation.
-- Middleware wraps every MCP method, including `initialize` and listings.
-  HTTP/SSE headers are available in `request.Meta.Headers`; map authorization
-  failures to `mcp.ErrUnauthorized` or `mcp.ErrForbidden` instead of exposing
-  implementation errors.
+- Middleware wraps every JSON-RPC MCP method, including `initialize` and
+  listings. HTTP/SSE headers are available in `request.Meta.Headers`. It does
+  not cover transport-only endpoints: legacy SSE GET `/sse` allocates a session
+  before JSON-RPC and does not invoke MCP middleware. For protected SSE,
+  configure `sse.Config.AuthorizeSession` to apply the same authorization
+  decision before allocation; a nil callback leaves session creation public.
+  `AllowedOrigins` is an exact allow-list for non-empty Origin values; duplicate
+  Origin values are rejected. In `NewTransportWithSSE`, an empty legacy
+  `AllowedOrigins` list inherits the HTTP list. Map auth failures to
+  `mcp.ErrUnauthorized` or `mcp.ErrForbidden`. When deriving HTTP status from a
+  legacy JSON-RPC response, inspect only top-level `error.code`; raw byte
+  searches can confuse nested `structuredContent` with an RPC error.
 - Configuration callers choose exactly one loader: `config.LoadEnv()` for
   `MCP_*` variables or `config.LoadYAML(path)` for the supported flat scalar
   YAML subset. Do not merge the returned values.
 
 ## Task workflow
 
-1. Inspect `AGENTS.md`, `DOC.md`, the current package API, and the relevant
-   runnable example before changing behavior. Preserve unrelated worktree
-   changes.
-2. Select the smallest transport-independent core change and keep transport
-   details in the appropriate subpackage. Route to the references below before
-   making lifecycle, config, or protocol decisions.
-3. Add or update focused tests for malformed JSON-RPC, cancellation,
-   authorization, limits, registry sealing, and concurrency whenever the
-   change touches those paths.
-4. Update the relevant runnable example and godoc. Keep protocol output and
-   diagnostics on their documented streams.
-5. Run `make lint` and `make tests`. For transport or concurrency changes also
-   run `go test -race ./...` and `git diff --check`. `make lint` can report a
-   non-fatal `govulncheck` network warning when the vulnerability database is
-   unreachable; report that limitation truthfully.
+1. Start with the relevant reference or example listed in Supporting material.
+   Verify API details against the task's current source before changing
+   behavior, and preserve unrelated worktree changes.
+2. Keep transport-independent logic in the core and transport details in the
+   appropriate subpackage. Consult the local lifecycle, configuration, and
+   API references before making decisions in those areas.
+3. Add or update focused tests when the user explicitly requests tests or
+   verification. Otherwise, do not add or run tests; report that they were
+   not run.
+4. Keep relevant skill-local examples and references aligned with the guidance
+   in this skill. Keep protocol output and diagnostics on their documented
+   streams.
+5. Use the [Testing reference](references/testing.md) for validation guidance.
+   Inspect changes before and after any mutating check, preserve unrelated
+   work, and report checks run, skipped, or blocked with their limitations.
 
 ## Supporting material
 
@@ -107,6 +116,6 @@ Read only the references relevant to the current task:
   [configuration examples](examples/configuration.md) when writing or
   reviewing sample servers.
 
-The repository's complete runnable examples live under `example/`; use those
-files as the source of truth when a snippet in a reference needs to be
-expanded.
+The examples in this skill are concise guidance snippets, not necessarily
+standalone programs. Verify API details against the implementation context
+when expanding them.

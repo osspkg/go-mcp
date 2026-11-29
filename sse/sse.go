@@ -7,7 +7,6 @@
 package sse
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -18,6 +17,7 @@ import (
 	"mime"
 	stdhttp "net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -42,15 +42,21 @@ const (
 
 // Config configures the legacy SSE endpoints.
 type Config struct {
-	Address      string
-	SSEPath      string
-	MessagePath  string
-	MaxBodyBytes int64
-	SessionTTL   time.Duration
-	MaxSessions  int
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
-	IdleTimeout  time.Duration
+	Address     string
+	SSEPath     string
+	MessagePath string
+	// AllowedOrigins is the exact list of accepted non-empty Origin values.
+	AllowedOrigins []string
+	// AuthorizeSession checks GET /sse before a session is allocated. If nil,
+	// session creation is public. Return mcp.ErrUnauthorized or mcp.ErrForbidden
+	// to reject the request.
+	AuthorizeSession func(*stdhttp.Request) error
+	MaxBodyBytes     int64
+	SessionTTL       time.Duration
+	MaxSessions      int
+	ReadTimeout      time.Duration
+	WriteTimeout     time.Duration
+	IdleTimeout      time.Duration
 }
 
 // DefaultConfig returns legacy endpoint defaults.
@@ -142,6 +148,7 @@ func NewHandler(server *mcp.Server, config Config) (*Handler, error) {
 	if config.MaxSessions <= 0 {
 		config.MaxSessions = defaults.MaxSessions
 	}
+	config.AllowedOrigins = slices.Clone(config.AllowedOrigins)
 	return &Handler{server: server, config: config, sessions: map[string]*session{}, shutdown: make(chan struct{})}, nil
 }
 
@@ -166,6 +173,12 @@ func (handler *Handler) Close() {
 
 // ServeHTTP implements net/http.Handler.
 func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
+	origins := request.Header.Values("Origin")
+	if len(origins) > 1 ||
+		(len(origins) == 1 && origins[0] != "" && !slices.Contains(handler.config.AllowedOrigins, origins[0])) {
+		stdhttp.Error(writer, "forbidden origin", stdhttp.StatusForbidden)
+		return
+	}
 	switch request.URL.Path {
 	case handler.config.SSEPath:
 		handler.serveSSE(writer, request)
@@ -186,6 +199,19 @@ func (handler *Handler) serveSSE(writer stdhttp.ResponseWriter, request *stdhttp
 	if !ok {
 		stdhttp.Error(writer, "streaming unsupported", stdhttp.StatusInternalServerError)
 		return
+	}
+	if authorize := handler.config.AuthorizeSession; authorize != nil {
+		if err := authorize(request); err != nil {
+			switch {
+			case errors.Is(err, mcp.ErrUnauthorized):
+				stdhttp.Error(writer, "unauthorized", stdhttp.StatusUnauthorized)
+			case errors.Is(err, mcp.ErrForbidden):
+				stdhttp.Error(writer, "forbidden", stdhttp.StatusForbidden)
+			default:
+				stdhttp.Error(writer, "internal error", stdhttp.StatusInternalServerError)
+			}
+			return
+		}
 	}
 	id, item, err := handler.newSession()
 	if err != nil {
@@ -244,11 +270,12 @@ func (handler *Handler) serveMessage(writer stdhttp.ResponseWriter, request *std
 	}
 	meta := mcp.RequestMeta{Transport: "sse", Headers: headers(request.Header), SessionID: id, Notify: handler.sendNotification(id), Call: handler.callClient(id)}
 	response, err := handler.server.ServeJSON(request.Context(), payload, meta)
-	if bytes.Contains(response, []byte(`"code":-32001`)) {
+	errorCode := rpcErrorCode(response)
+	if errors.Is(err, mcp.ErrUnauthorized) || errorCode == -32001 {
 		writer.WriteHeader(stdhttp.StatusUnauthorized)
 		return
 	}
-	if bytes.Contains(response, []byte(`"code":-32003`)) {
+	if errors.Is(err, mcp.ErrForbidden) || errorCode == -32003 {
 		writer.WriteHeader(stdhttp.StatusForbidden)
 		return
 	}
@@ -417,6 +444,18 @@ func isRPCResponse(payload []byte) bool {
 		return false
 	}
 	return len(envelope.Result) > 0 || len(envelope.Error) > 0
+}
+
+func rpcErrorCode(payload []byte) int {
+	var response struct {
+		Error *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(payload, &response) != nil || response.Error == nil {
+		return 0
+	}
+	return response.Error.Code
 }
 
 func (handler *Handler) getSession(id string) *session {

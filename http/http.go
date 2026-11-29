@@ -7,7 +7,6 @@
 package http
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -30,6 +29,7 @@ import (
 )
 
 const (
+	jsonRPCVersion                = "2.0"
 	modernProtocolVersion         = "2026-07-28"
 	legacyProtocolVersion         = "2025-11-25"
 	modernEventQueueSize          = 16
@@ -133,6 +133,9 @@ func (transport *Transport) Serve(ctx context.Context, server *mcp.Server) error
 		}
 		if legacyConfig.MessagePath == "" {
 			legacyConfig.MessagePath = legacyDefaults.MessagePath
+		}
+		if len(legacyConfig.AllowedOrigins) == 0 {
+			legacyConfig.AllowedOrigins = slices.Clone(config.AllowedOrigins)
 		}
 		var legacyErr error
 		legacy, legacyErr = sse.NewHandler(server, legacyConfig)
@@ -255,7 +258,9 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 		stdhttp.NotFound(writer, request)
 		return
 	}
-	if origin := request.Header.Get("Origin"); origin != "" && !slices.Contains(handler.config.AllowedOrigins, origin) {
+	origins := request.Header.Values("Origin")
+	if len(origins) > 1 ||
+		(len(origins) == 1 && origins[0] != "" && !slices.Contains(handler.config.AllowedOrigins, origins[0])) {
 		stdhttp.Error(writer, "forbidden origin", stdhttp.StatusForbidden)
 		return
 	}
@@ -366,13 +371,14 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 		return
 	}
 	response, err := handler.server.ServeJSON(request.Context(), payload, meta)
-	if errors.Is(err, mcp.ErrUnauthorized) || bytes.Contains(response, []byte(`"code":-32001`)) {
+	errorCode := responseErrorCode(response)
+	if errors.Is(err, mcp.ErrUnauthorized) || errorCode == -32001 {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(stdhttp.StatusUnauthorized)
 		_, _ = writer.Write(response)
 		return
 	}
-	if errors.Is(err, mcp.ErrForbidden) || bytes.Contains(response, []byte(`"code":-32003`)) {
+	if errors.Is(err, mcp.ErrForbidden) || errorCode == -32003 {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(stdhttp.StatusForbidden)
 		_, _ = writer.Write(response)
@@ -386,7 +392,7 @@ func (handler *Handler) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhtt
 		writer.WriteHeader(stdhttp.StatusAccepted)
 		return
 	}
-	if sessionID == "" && isInitialize(payload) {
+	if sessionID == "" && isSuccessfulInitialize(payload, response) {
 		sessionID, err = handler.newSession()
 		if err != nil {
 			stdhttp.Error(writer, "session capacity reached", stdhttp.StatusServiceUnavailable)
@@ -422,7 +428,7 @@ func (handler *Handler) serveModernPost(writer stdhttp.ResponseWriter, request *
 		if isRPCNotification(payload) {
 			return nil
 		}
-		message, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+		message, err := json.Marshal(map[string]any{"jsonrpc": jsonRPCVersion, "method": method, "params": params})
 		if err != nil {
 			return err
 		}
@@ -774,7 +780,7 @@ func (handler *Handler) sendNotification(sessionID string) mcp.NotificationSende
 			return ctx.Err()
 		default:
 		}
-		payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+		payload, err := json.Marshal(map[string]any{"jsonrpc": jsonRPCVersion, "method": method, "params": params})
 		if err != nil {
 			return err
 		}
@@ -797,7 +803,7 @@ func (handler *Handler) callClient(sessionID string) mcp.ClientCaller {
 		id := sessionID + ":req:" + strconv.FormatUint(session.next, 10)
 		waiter := make(chan []byte, 1)
 		session.pending[id] = waiter
-		payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		payload, err := json.Marshal(map[string]any{"jsonrpc": jsonRPCVersion, "id": id, "method": method, "params": params})
 		if err == nil {
 			session.events = append(session.events, streamEvent{id: sessionID + ":" + strconv.FormatUint(session.next, 10), data: payload})
 			if len(session.events) > streamEventLimit {
@@ -906,13 +912,33 @@ func isInitialize(payload []byte) bool {
 	return json.Unmarshal(payload, &request) == nil && request.Method == "initialize"
 }
 
+func isSuccessfulInitialize(payload, response []byte) bool {
+	var request struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+	}
+	if json.Unmarshal(payload, &request) != nil ||
+		request.JSONRPC != jsonRPCVersion || request.Method != "initialize" || len(request.ID) == 0 {
+		return false
+	}
+
+	var result struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	return json.Unmarshal(response, &result) == nil &&
+		result.JSONRPC == jsonRPCVersion && len(result.Result) > 0 && len(result.Error) == 0
+}
+
 func isRPCNotification(payload []byte) bool {
 	var request struct {
 		JSONRPC string          `json:"jsonrpc"`
 		Method  string          `json:"method"`
 		ID      json.RawMessage `json:"id"`
 	}
-	return json.Unmarshal(payload, &request) == nil && request.JSONRPC == "2.0" && request.Method != "" && len(request.ID) == 0
+	return json.Unmarshal(payload, &request) == nil && request.JSONRPC == jsonRPCVersion && request.Method != "" && len(request.ID) == 0
 }
 
 func modernRequestHeaders(payload []byte) (modernRequestMetadata, bool) {
@@ -1020,7 +1046,7 @@ func writeProtocolHTTPError(writer stdhttp.ResponseWriter, payload []byte, failu
 			Message string `json:"message"`
 			Data    any    `json:"data,omitempty"`
 		} `json:"error"`
-	}{JSONRPC: "2.0", ID: request.ID, Error: struct {
+	}{JSONRPC: jsonRPCVersion, ID: request.ID, Error: struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Data    any    `json:"data,omitempty"`

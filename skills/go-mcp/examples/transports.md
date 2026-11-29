@@ -1,8 +1,8 @@
 # Transport server examples
 
 Use these patterns when a task asks for a minimal server for one transport.
-The complete runnable versions are in `example/stdio`, `example/http`, and
-`example/sse`.
+These are concise guidance snippets; use the local API reference for details
+about the transport constructors and their contracts.
 
 ## Stdio
 
@@ -46,6 +46,13 @@ transport := sse.NewTransport(sse.Config{
 })
 return server.Run(transport)
 ```
+
+Legacy SSE GET `/sse` does not run MCP middleware. For a protected SSE
+endpoint, configure `sse.Config.AuthorizeSession` to authenticate the request
+before a session slot is allocated; a nil callback leaves session creation
+public. Set `AllowedOrigins` to the exact accepted browser origins. With
+`NewTransportWithSSE`, an empty SSE `AllowedOrigins` list inherits the HTTP
+transport allow-list.
 
 ## One HTTP listener for both protocols
 

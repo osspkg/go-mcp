@@ -34,9 +34,8 @@ middleware, and run enabled transports through Run.
 ## 1. Purpose and scope
 
 Use go-mcp when you need to embed an MCP server in a CLI, local agent, or HTTP
-service. Generated model serializers use `github.com/mailru/easyjson`; all
-other runtime code uses the standard library. Linters and development tools
-remain development-only.
+service. Model serialization and all other runtime code use the Go standard
+library. Linters and development tools remain development-only.
 
 Supported features:
 
@@ -83,16 +82,16 @@ Request flow:
 
 ## 3. Quick start
 
-The following is a minimal typed-tool server over stdio. Tool models are
-pointers to application structures and implement json.Unmarshaler/json.Marshaler
-(normally through explicit methods backed by encoding/json).
+The following is a minimal typed-tool server over stdio. The input model is a
+pointer to an application struct. The standard `encoding/json` package handles
+input and output serialization from struct tags; custom JSON methods are also
+honored.
 
 ~~~go
 package main
 
 import (
     "context"
-    "encoding/json"
     "fmt"
     "os"
 
@@ -100,15 +99,11 @@ import (
     "go.osspkg.com/mcp/stdio"
 )
 
-//go:generate go run github.com/mailru/easyjson/easyjson models.go
-
-//easyjson:json
 type AddInput struct {
     A int `json:"a" mcp:"description=First addend"`
     B int `json:"b" mcp:"description=Second addend"`
 }
 
-//easyjson:json
 type AddOutput struct {
     Result int `json:"result"`
 }
@@ -434,12 +429,10 @@ represents an action. The generic input and output types make the wire
 contract explicit:
 
 ~~~go
-//easyjson:json
 type LookupInput struct {
     ID string `json:"id" mcp:"description=Customer identifier"`
 }
 
-//easyjson:json
 type LookupOutput struct {
     Name  string `json:"name"`
     Level string `json:"level"`
@@ -515,12 +508,12 @@ cannot list, inspect, retrieve results for, or cancel them by task ID.
 The primary tool API is a generic function:
 
 ~~~go
-type ToolHandler[In json.Unmarshaler, Out json.Marshaler] func(
+type ToolHandler[In any, Out any] func(
     context.Context,
     In,
 ) (Out, error)
 
-func RegisterTool[In json.Unmarshaler, Out json.Marshaler](
+func RegisterTool[In any, Out any](
     server *Server,
     name string,
     description string,
@@ -528,10 +521,11 @@ func RegisterTool[In json.Unmarshaler, Out json.Marshaler](
 ) error
 ~~~
 
-In and Out must be pointers to application structures. Mark model types with
-`//easyjson:json` and generate their standard `UnmarshalJSON` and `MarshalJSON`
-methods with easyjson. This makes the contract explicit and lets registration
-validate the JSON codec.
+In must be a pointer to a struct so the library can derive its input schema.
+Input and output values use `encoding/json` and their `json` tags; custom
+`MarshalJSON` and `UnmarshalJSON` methods are honored. Output schemas are
+inferred for pointer-to-struct output types, or can be supplied explicitly in
+`ToolOptions`.
 
 JSON Schema is built from fields and tags:
 
@@ -625,8 +619,11 @@ request. A prompt must have either Messages or Handler.
 
 ## 7. Middleware and authorization
 
-Middleware runs for initialize, discovery methods, and catalog calls on every
-transport. A bearer-token check can look like this:
+Middleware runs for each JSON-RPC MCP request, including initialize, discovery,
+and catalog calls. Transport handshakes are separate; in particular, legacy
+SSE GET /sse does not run MCP middleware. Use `sse.Config.AuthorizeSession` to
+authorize that handshake before it allocates a session. A bearer-token check
+for JSON-RPC requests can look like this:
 
 ~~~go
 func requireToken(next mcp.Handler) mcp.Handler {
@@ -652,7 +649,9 @@ response itself.
 | other error | -32603 or safe tool error | 200/500 depending on context |
 
 For stdio, these remain JSON-RPC errors. HTTP and SSE add the corresponding
-status without disclosing secrets.
+status without disclosing secrets. When mapping a JSON-RPC response to an HTTP
+status, legacy HTTP and SSE inspect only the top-level `error.code`; a matching
+code nested inside successful `structuredContent` does not change the status.
 
 ## 8. JSON-RPC and MCP methods
 
@@ -773,10 +772,14 @@ GET endpoint, session ID, or resumable `Last-Event-ID` stream.
 For 2025-11-25 compatibility, `initialize` can create an `Mcp-Session-Id` and
 subsequent requests can use the session-bound GET stream with bounded event
 history and `Last-Event-ID` resumption. That legacy path also supports
-server-initiated requests. The transport supports body limits, legacy session
-TTL and capacity, configured timeouts, and graceful shutdown. CORS is not
-enabled by default. Configure `AllowedOrigins` with the exact origins accepted
-by the endpoint; an unlisted non-empty Origin receives HTTP 403.
+server-initiated requests. The server returns a session ID only after a valid
+JSON-RPC 2.0 `initialize` request with an ID receives a successful result;
+malformed requests, notifications, and middleware rejections do not allocate a
+session. The transport supports body limits, legacy session TTL and capacity,
+configured timeouts, and graceful shutdown. CORS is not enabled by default.
+Configure `AllowedOrigins` with the exact origins accepted by the endpoint; an
+unlisted non-empty Origin receives HTTP 403, and requests with multiple Origin
+values are rejected.
 
 To mount the handler in an existing mux:
 
@@ -824,7 +827,14 @@ if err := server.Run(transport); err != nil {
 
 GET /sse returns text/event-stream and an endpoint event with the message URL.
 POST /message?sessionId=... places the response in the SSE queue. The session
-is removed when the client disconnects.
+is removed when the client disconnects. Set `AllowedOrigins` to the exact
+browser origins accepted on both `/sse` and `/message`; an unlisted non-empty
+Origin receives HTTP 403, and multiple Origin values are rejected. Set
+`AuthorizeSession` to authenticate or authorize GET /sse before it allocates a
+session; MCP middleware protects JSON-RPC methods but does not run for this
+transport handshake. The callback should return `mcp.ErrUnauthorized` or
+`mcp.ErrForbidden` for rejected requests. A nil callback leaves session
+creation public.
 
 HTTP can serve Streamable HTTP and legacy SSE on one listener:
 
@@ -847,14 +857,15 @@ Full HTTP transport settings:
 
 ~~~go
 type Config struct {
-    Address      string
-    Path         string
-    MaxBodyBytes int64
-    SessionTTL   time.Duration
-    MaxSessions  int
-    ReadTimeout  time.Duration
-    WriteTimeout time.Duration
-    IdleTimeout  time.Duration
+    Address        string
+    Path           string
+    AllowedOrigins []string
+    MaxBodyBytes   int64
+    SessionTTL     time.Duration
+    MaxSessions    int
+    ReadTimeout    time.Duration
+    WriteTimeout   time.Duration
+    IdleTimeout    time.Duration
 }
 
 func DefaultConfig() Config
@@ -871,15 +882,17 @@ SSE Config has the same fields and additionally SSEPath and MessagePath:
 
 ~~~go
 type Config struct {
-    Address      string
-    SSEPath      string
-    MessagePath  string
-    MaxBodyBytes int64
-    SessionTTL   time.Duration
-    MaxSessions  int
-    ReadTimeout  time.Duration
-    WriteTimeout time.Duration
-    IdleTimeout  time.Duration
+    Address          string
+    SSEPath          string
+    MessagePath      string
+    AllowedOrigins   []string
+    AuthorizeSession func(*http.Request) error
+    MaxBodyBytes     int64
+    SessionTTL       time.Duration
+    MaxSessions      int
+    ReadTimeout      time.Duration
+    WriteTimeout     time.Duration
+    IdleTimeout      time.Duration
 }
 
 func DefaultConfig() Config
@@ -887,6 +900,10 @@ func NewTransport(config Config) *Transport
 func NewHandler(server *mcp.Server, config Config) (*Handler, error)
 func (h *Handler) Close()
 ~~~
+
+When using `NewTransportWithSSE`, an empty SSE `AllowedOrigins` list inherits
+the Streamable HTTP `AllowedOrigins` list. A standalone SSE transport uses its
+own list.
 
 ### Stdio limits and request observation
 
@@ -1228,6 +1245,7 @@ For your own tool, test:
 | 2026-11-28 | Updated the guide for modern stateless MCP 2026-07-28 requests, legacy 2025-11-25 compatibility, and the `resultType` fallback. |
 | 2026-09-19 | Added lazy child-process startup for stdio clients with context-bound termination and stderr isolation. |
 | 2026-09-19 | Added the stdlib-only MCP client package and runnable client example for stdio, Streamable HTTP, and legacy SSE. |
+| 2026-11-29 | Replaced generated easyjson serializers with the standard library encoding/json. |
 | 2026-09-19 | Replaced handwritten model JSON methods with generated easyjson serializers. |
 | 2026-09-19 | Added the English API reference and developer use cases. |
 | 2026-09-19 | Added background cleanup for expired SSE sessions and their streams. |

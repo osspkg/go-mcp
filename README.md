@@ -63,19 +63,16 @@ go get go.osspkg.com/mcp
 
 ### Typed tools
 
-Generate standard JSON interfaces with easyjson. `json` tags define the wire
-name and whether a field is optional; `mcp` supplies schema descriptions and
-can mark primitive inputs for modern HTTP header mirroring with `header=...`.
+Use ordinary Go structs for typed tool models. `encoding/json` reads their
+`json` tags to determine wire names and optional fields; `mcp` tags supply
+schema descriptions and can mark primitive inputs for modern HTTP header
+mirroring with `header=...`.
 
 ```go
-//go:generate go run github.com/mailru/easyjson/easyjson models.go
-
-//easyjson:json
 type greetingInput struct {
 	Name string `json:"name" mcp:"description=Name to greet"`
 }
 
-//easyjson:json
 type greetingOutput struct { Greeting string `json:"greeting"` }
 
 server, _ := mcp.New(mcp.ServerInfo{Name: "greetings", Version: "1.0.0"})
@@ -88,8 +85,8 @@ _ = mcp.RegisterTool(server, "greet", "Returns a greeting",
 
 ## Middleware and authorization
 
-Middleware runs for every MCP method, including initialization and catalog
-listings. For HTTP and SSE, request headers are available through
+Middleware runs for every JSON-RPC MCP method, including initialization and
+catalog listings. For HTTP and SSE, request headers are available through
 `request.Meta.Headers`.
 
 ```go
@@ -104,6 +101,11 @@ server, _ := mcp.New(mcp.ServerInfo{Name: "secured", Version: "1.0.0"},
 	}),
 )
 ```
+
+Legacy SSE GET `/sse` is a transport handshake and does not run MCP middleware.
+For a protected SSE endpoint, configure `sse.Config.AuthorizeSession` to apply
+the same authorization decision before session allocation. A nil callback
+leaves session creation public.
 
 ## Transports
 
@@ -134,7 +136,9 @@ request-scoped SSE stream; accepted notifications return `202 Accepted` with
 an empty body. Long-lived change events use `subscriptions/listen`. The
 2025-11-25 compatibility path retains session headers, `GET /mcp`, and
 `Last-Event-ID` resumption. Set `AllowedOrigins` to the exact origins accepted
-by the endpoint; non-empty unlisted origins receive HTTP 403.
+by the endpoint; non-empty unlisted origins receive HTTP 403, and requests with
+multiple Origin values are rejected. The legacy path issues a session ID only
+after a valid `initialize` request with an ID receives a successful result.
 
 Server-to-client features use `RequestFromContext(ctx)` inside a typed handler:
 
@@ -164,7 +168,15 @@ Each SSE session uses a bounded queue of 16 messages. Expired sessions are
 removed by a background cleanup goroutine according to `SessionTTL`; associated
 SSE streams are closed, and POST waits for queue capacity or request context
 cancellation. Transport shutdown also closes active SSE sessions and stops the
-cleanup goroutine.
+cleanup goroutine. The GET `/sse` handshake allocates a session without running
+MCP middleware. Configure `AuthorizeSession` to authenticate it when the SSE
+endpoint is protected; a nil callback leaves session creation public. Use
+`AllowedOrigins` to restrict both `/sse` and `/message` to exact browser origins.
+Unlisted non-empty origins receive HTTP 403, and multiple Origin values are
+rejected. In `NewTransportWithSSE`, an empty SSE `AllowedOrigins` list inherits
+the HTTP transport list. For JSON-RPC replies, legacy HTTP and SSE inspect the
+top-level `error.code`; nested tool output cannot misclassify a successful
+result.
 
 For one listener serving both Streamable HTTP and legacy SSE, use
 `NewTransportWithSSE`:

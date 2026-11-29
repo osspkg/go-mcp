@@ -418,17 +418,19 @@ func cloneBoolPointer(input *bool) *bool {
 }
 
 // ToolHandler processes typed input and produces typed output.
-type ToolHandler[In json.Unmarshaler, Out json.Marshaler] func(context.Context, In) (Out, error)
+type ToolHandler[In any, Out any] func(context.Context, In) (Out, error)
 
-// RegisterTool adds a typed MCP tool. In and Out must be pointers to structs
-// implementing json.Unmarshaler and json.Marshaler respectively.
-func RegisterTool[In json.Unmarshaler, Out json.Marshaler](server *Server, name, description string, handler ToolHandler[In, Out]) error {
+// RegisterTool adds a typed MCP tool. In must be a pointer to a struct. Input
+// and output values are encoded with encoding/json, including any custom JSON
+// methods implemented by their types.
+func RegisterTool[In any, Out any](server *Server, name, description string, handler ToolHandler[In, Out]) error {
 	return RegisterToolWithOptions[In, Out](server, name, description, ToolOptions{}, handler)
 }
 
 // RegisterToolWithOptions adds a typed tool with optional annotations, icons,
-// and a JSON Schema for structured output.
-func RegisterToolWithOptions[In json.Unmarshaler, Out json.Marshaler](server *Server, name, description string, options ToolOptions, handler ToolHandler[In, Out]) error {
+// and a JSON Schema for structured output. In must be a pointer to a struct;
+// input and output values are encoded with encoding/json.
+func RegisterToolWithOptions[In any, Out any](server *Server, name, description string, options ToolOptions, handler ToolHandler[In, Out]) error {
 	if server == nil {
 		return errors.New("mcp: nil server")
 	}

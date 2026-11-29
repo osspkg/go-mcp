@@ -54,5 +54,5 @@ When both HTTP and SSE are enabled, the returned HTTP transport serves `/mcp`,
 enabled, the corresponding adapter is returned. Stdio requires non-nil input
 and output streams.
 
-See [configuration examples](../examples/configuration.md) and the runnable
-programs in `example/config-env` and `example/config-yaml`.
+See the local [configuration examples](../examples/configuration.md) for
+environment and YAML usage.

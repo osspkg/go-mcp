@@ -156,12 +156,7 @@ type ToolsListResult struct {
 	CacheScope string `json:"cacheScope,omitempty"`
 }
 
-//go:generate go run github.com/mailru/easyjson/easyjson -output_filename=client_easyjson.go client.go
-
 // Content is one MCP content block.
-//
-//easyjson:json
-//nolint:recvcheck // easyjson generates json.Marshaler on a value and json.Unmarshaler on a pointer.
 type Content struct {
 	Type        string            `json:"type"`
 	Text        string            `json:"text,omitempty"`

@@ -2,25 +2,21 @@
 
 Read this reference before declaring a go-mcp change complete.
 
-## Required commands
+## Quality gates
 
-Run from the repository root:
+Use the validation commands defined by the target project when the user asks
+for code checks or test verification. Before running a check, determine whether
+it downloads dependencies, generates code, or rewrites files. Inspect the
+worktree before and after mutating checks and preserve unrelated changes.
 
-```bash
-make lint
-make tests
-go test -race ./...
-git diff --check
-```
+Add or run tests only when the user explicitly asks for tests or verification.
+Otherwise skip test execution and say so. When verification is requested,
+choose focused tests for the changed behavior; use race or concurrency checks
+when relevant and supported by the target project.
 
-`make tests` runs the unit subset with the race detector and coverage. The
-standalone race command covers all packages, including `example/*`, so new
-examples must compile without external services.
-
-`make lint` runs goppy, goimports, gofmt, golangci-lint, and govulncheck. A
-read-only golangci cache only produces warnings. If govulncheck cannot reach
-`vuln.go.dev`, record that the vulnerability database was unavailable; do not
-claim a clean vulnerability scan.
+Report a check as incomplete if a required cache, service, or vulnerability
+database is unavailable. Do not describe a skipped or incomplete check as
+passing.
 
 ## Focused coverage
 
